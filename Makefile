@@ -51,7 +51,8 @@ install: ## install the pinned dependencies
 
 protos: ## generate womd_protos/ from proto/
 	$(PYTHON) -m grpc_tools.protoc --proto_path=proto --python_out=. \
-		proto/womd_protos/scenario.proto proto/womd_protos/map.proto
+		proto/womd_protos/scenario.proto proto/womd_protos/map.proto \
+		proto/womd_protos/motion_submission.proto
 	touch womd_protos/__init__.py
 
 test: export OMP_NUM_THREADS = 1
