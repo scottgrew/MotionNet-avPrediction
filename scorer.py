@@ -1,4 +1,4 @@
-"""Step 5 of 5.
+"""Step 6 of 6.
 
 Host-side driver that writes predictions, then runs Waymo's own metrics inside
 a linux/amd64 Docker container.
