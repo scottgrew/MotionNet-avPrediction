@@ -88,3 +88,6 @@ make score      # Waymo's metrics, in Docker
 - One training run, so run-to-run spread hasn't been measured.
 - `make score` handles a slice of scenes. On the full split its ground truth doesn't fit in
   memory, so the numbers above come from Waymo's evaluation server.
+- A stop point exactly at the scene's origin (the self-driving car's position at the
+  current step) is stored as zeros, which also mean "no stop point", so that one is dropped.
+  Fixing it needs a presence flag in the staged files and a restage.

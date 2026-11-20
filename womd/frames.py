@@ -109,6 +109,9 @@ def map_rows_to_frame(rows: ndarray, frame: Frame) -> ndarray:
         rows[..., layout.MAP_DIRECTION], frame.heading
     )
     stop_points = rows[..., layout.MAP_STOP_POINT]
+    # Zeros mean "no stop point", so a real stop point at the scene origin
+    # is dropped too (README, Known limitations); the staged format has no
+    # presence flag to tell the two apart.
     # Two comparisons, because .any over the strided last axis is slower.
     has_stop_point = (stop_points[..., 0] != 0.0) | (stop_points[..., 1] != 0.0)
     # Few dots carry a stop point, so only theirs are moved.
