@@ -13,6 +13,7 @@ import argparse
 import functools
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import foxglove
 import numpy as np
@@ -36,6 +37,7 @@ WAIT_SECONDS = 0.1
 # the same one.
 BOX_HEIGHT = 1.5
 MAP_LINE_WIDTH = 0.15
+STOP_SIGN_MARKER_METRES = 0.4
 FUTURE_LINE_WIDTH = 0.3
 # A future's opacity is this floor plus the rest scaled by its confidence
 # over the target's most confident future.
@@ -94,26 +96,56 @@ def line_strip(positions: ndarray, width: float, line_color: messages.Color):
     )
 
 
+class SceneEntityRef(NamedTuple):
+    """Foxglove's SceneEntity hides its id; tests read this view."""
+
+    id: str
+    foxglove: messages.SceneEntity
+
+
+class LayerUpdate(NamedTuple):
+    """Foxglove's SceneUpdate hides its entities list, so callers inspect
+    this wrapper and log the bundled message.
+    """
+
+    entities: list[SceneEntityRef]
+    message: messages.SceneUpdate
+
+
 def scene_update(name: str, stamp: Timestamp, **primitives: list):
     """One scene-frame entity; sending another with the same name replaces
     it in the viewer.
     """
-    entity = messages.SceneEntity(
+    foxglove = messages.SceneEntity(
         timestamp=stamp, frame_id=FRAME_ID, id=name, **primitives
     )
-    return messages.SceneUpdate(entities=[entity])
+    entities = [SceneEntityRef(name, foxglove)]
+    return LayerUpdate(entities, messages.SceneUpdate(entities=[foxglove]))
 
 
-def map_update(scenario: StagedFile, stamp: Timestamp) -> messages.SceneUpdate:
+def map_update(scenario: StagedFile, stamp: Timestamp) -> LayerUpdate:
     """Every map feature as one line through its dots, coloured by kind."""
+    if len(scenario.feature_lengths) == 0:
+        return scene_update("map", stamp, lines=[], cubes=[])
     split_at = np.cumsum(scenario.feature_lengths)[:-1]
     lines = []
+    cubes = []
+    marker = STOP_SIGN_MARKER_METRES
+    marker_size = messages.Vector3(x=marker, y=marker, z=marker)
     for feature_rows in np.split(scenario.map_rows, split_at):
         kind = feature_rows[0, layout.MAP_KIND].argmax()
         positions = feature_rows[:, layout.MAP_POSITION]
         kind_color = MAP_KIND_COLORS[kind]
-        lines.append(line_strip(positions, MAP_LINE_WIDTH, kind_color))
-    return scene_update("map", stamp, lines=lines)
+        if len(positions) == 1:
+            pose = flat_pose(positions[0], 0.0, 0.0)
+            cubes.append(
+                messages.CubePrimitive(
+                    pose=pose, size=marker_size, color=kind_color
+                )
+            )
+        else:
+            lines.append(line_strip(positions, MAP_LINE_WIDTH, kind_color))
+    return scene_update("map", stamp, lines=lines, cubes=cubes)
 
 
 def agent_color(rows: ndarray, is_target: bool) -> messages.Color:
@@ -150,12 +182,16 @@ def futures_update(scenario, tracks: ndarray, kept: Kept, stamp: Timestamp):
     """
     floor = FUTURE_OPACITY_FLOOR
     lines = []
-    kept_rows = zip(tracks, kept.trajectories.numpy(), kept.confidences)
+    kept_rows = zip(
+        tracks, kept.trajectories.numpy(), kept.confidences, strict=True
+    )
     for track_index, paths, confidences in kept_rows:
         frame = frames.agent_frame(scenario.track_rows[track_index])
         scene_paths = frames.positions_from_frame(paths, frame)
         relative_confidences = confidences / confidences.max()
-        for path, confidence in zip(scene_paths, relative_confidences):
+        for path, confidence in zip(
+            scene_paths, relative_confidences, strict=True
+        ):
             start = frame.origin[None]
             positions = np.concatenate([start, path])
             opacity = floor + (1.0 - floor) * float(confidence)
@@ -165,11 +201,11 @@ def futures_update(scenario, tracks: ndarray, kept: Kept, stamp: Timestamp):
     return scene_update("futures", stamp, lines=lines)
 
 
-def deletion_update(stamp: Timestamp) -> messages.SceneUpdate:
+def deletion_update(stamp: Timestamp) -> LayerUpdate:
     deletion = messages.SceneEntityDeletion(
         timestamp=stamp, type=messages.SceneEntityDeletionType.All, id=""
     )
-    return messages.SceneUpdate(deletions=[deletion])
+    return LayerUpdate([], messages.SceneUpdate(deletions=[deletion]))
 
 
 class LiveView:
@@ -194,7 +230,8 @@ class LiveView:
         kept = submit.predict_scene(self.predict, scenario, tracks)
         milliseconds = 1000 * (time.perf_counter() - start)
         now = messages.Timestamp.now()
-        self.futures_channel.log(futures_update(scenario, tracks, kept, now))
+        futures = futures_update(scenario, tracks, kept, now)
+        self.futures_channel.log(futures.message)
         print(
             f"{scenario.scenario_id}: {len(tracks)} targets predicted in"
             f" {milliseconds:.0f} ms"
@@ -207,17 +244,16 @@ class LiveView:
         """
         tracks = views.designated_tracks(scenario)
         now = messages.Timestamp.now()
-        self.futures_channel.log(deletion_update(now))
-        self.map_channel.log(map_update(scenario, now))
+        self.futures_channel.log(deletion_update(now).message)
+        self.map_channel.log(map_update(scenario, now).message)
         start = time.monotonic()
         step_count = scenario.track_valid.shape[1]
         for step in range(step_count):
             due = start + step * layout.TIMESTEP_SECONDS
             time.sleep(max(0.0, due - time.monotonic()))
             step_time = messages.Timestamp.now()
-            self.agents_channel.log(
-                agents_update(scenario, tracks, step, step_time)
-            )
+            agents = agents_update(scenario, tracks, step, step_time)
+            self.agents_channel.log(agents.message)
             if step == layout.CURRENT_STEP_INDEX:
                 self.predict_now(scenario, tracks)
 

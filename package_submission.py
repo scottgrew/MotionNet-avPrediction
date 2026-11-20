@@ -68,11 +68,11 @@ def package(npz: Path, meta: Path, out_dir: Path, method_name: str, split: str):
     archive_path = out_dir / f"{split}_submission.tar.gz"
     # Python writes the archive, so macOS tar cannot add the hidden ._ member
     # that got run 41's first upload refused; mtime 0 makes it reproducible.
-    with archive_path.open("wb") as out, GzipFile(
-        filename="", mode="wb", fileobj=out, mtime=0
-    ) as gz, tarfile.open(
-        fileobj=gz, mode="w", format=tarfile.GNU_FORMAT
-    ) as tar:
+    with (
+        archive_path.open("wb") as out,
+        GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar,
+    ):
         info = tarfile.TarInfo(name=ARCHIVE_MEMBER)
         info.size = len(payload)
         info.uid = info.gid = 0

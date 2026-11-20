@@ -33,7 +33,7 @@ def reachable_endpoints(paths: list[Path]) -> tuple[Tensor, Tensor]:
     positions = []
     ended_early = 0
     for path in paths:
-        scenario = formats.StagedFile.load(path)
+        scenario = formats.TrackArrays.load(path)
         eligible = views.eligible_tracks(scenario, designated_only=True)
         for track_index in eligible:
             if not scenario.track_valid[track_index, -1]:
@@ -43,6 +43,11 @@ def reachable_endpoints(paths: list[Path]) -> tuple[Tensor, Tensor]:
             own_rows = frames.rows_to_frame(rows, frames.agent_frame(rows))
             histories.append(own_rows[layout.HISTORY])
             positions.append(own_rows[-1, layout.AGENT_POSITION])
+    staged_directory = paths[0].parent if paths else "(no staged files)"
+    if not histories:
+        raise ValueError(
+            f"no designated track is valid at 8 s in {staged_directory}"
+        )
     history = torch.from_numpy(np.stack(histories))
     endpoints = torch.from_numpy(np.stack(positions))
     type_index = model.predicted_type_index(history)

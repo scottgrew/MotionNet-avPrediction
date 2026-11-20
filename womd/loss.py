@@ -68,6 +68,22 @@ def gaussian_nll(predicted: ModePredictions, target: Tensor) -> Tensor:
     return per_axis.sum(dim=-1)
 
 
+def assigned_nll(predicted: ModePredictions, future, mask, mode) -> Tensor:
+    """Gaussian NLL for the assigned mode only, averaged over valid steps."""
+    batch_size = mode.shape[0]
+    pick = mode.view(batch_size, 1, 1, 1)
+    expand = (-1, 1, *future.shape[1:])
+    trajectories = predicted.trajectories.gather(1, pick.expand(expand))
+    log_sigma = predicted.log_standard_deviation.gather(1, pick.expand(expand))
+    trajectories = trajectories.squeeze(1)
+    log_sigma = log_sigma.squeeze(1)
+    error = trajectories - future
+    standardised_error = error / log_sigma.exp()
+    per_axis = log_sigma + 0.5 * standardised_error**2 + HALF_LOG_TWO_PI
+    step_nll = per_axis.sum(dim=-1)
+    return mean_over_valid_steps(step_nll.unsqueeze(1), mask).squeeze(1)
+
+
 def loss_terms(predicted: ModePredictions, targets, assigned_mode=None):
     """Combines the assigned anchor's Gaussian NLL with cross-entropy over
     anchors for a TargetInputs batch, averaged only over samples with a
@@ -75,17 +91,15 @@ def loss_terms(predicted: ModePredictions, targets, assigned_mode=None):
     already has it.
     """
     future = observed_future(targets)
-    step_nll = gaussian_nll(predicted, future)
-    mode_nll = mean_over_valid_steps(step_nll, targets.future_mask)
-    scoreable = targets.future_mask.any(dim=-1).to(step_nll.dtype)
-    scoreable_count = scoreable.sum().clamp_min(1.0)
+    scoreable = targets.future_mask.any(dim=-1)
     if assigned_mode is None:
         assigned_mode = anchor_assigned_mode(predicted.anchors, targets)
-
-    # Only the assigned anchor's per-mode NLL counts toward the
-    # regression term.
-    assigned_nll = mode_nll.gather(1, assigned_mode[:, None]).squeeze(1)
-    regression = (assigned_nll * scoreable).sum() / scoreable_count
+    per_target = assigned_nll(
+        predicted, future, targets.future_mask, assigned_mode
+    )
+    scoreable_count = scoreable.to(per_target.dtype).sum().clamp_min(1.0)
+    scoreable = scoreable.to(per_target.dtype)
+    regression = (per_target * scoreable).sum() / scoreable_count
     cross_entropy = torch.nn.functional.cross_entropy(
         predicted.confidence_logits, assigned_mode, reduction="none"
     )
@@ -102,5 +116,7 @@ def round_loss_terms(rounds: RoundPredictions, targets: TargetInputs):
     per_round = [
         loss_terms(predicted, targets, assigned_mode) for predicted in rounds
     ]
-    averaged = [torch.stack(terms).mean() for terms in zip(*per_round)]
+    averaged = [
+        torch.stack(terms).mean() for terms in zip(*per_round, strict=True)
+    ]
     return LossTerms(*averaged)

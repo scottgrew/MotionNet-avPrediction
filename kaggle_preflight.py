@@ -1,6 +1,6 @@
-"""Runs at the end of each Kaggle session and fails if any file in the working
-directory looks like a credential, so one never ends up in a saved Kaggle
-version. Usage: kaggle_preflight.py WORKING_DIRECTORY.
+"""Runs at the end of each Kaggle session and fails if any *.json file in the
+working directory looks like a credential, so one never ends up in a saved
+Kaggle version. Usage: kaggle_preflight.py WORKING_DIRECTORY.
 """
 
 from __future__ import annotations

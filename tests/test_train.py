@@ -5,6 +5,7 @@ and the Kaggle kernel's command line.
 import ast
 import contextlib
 import io
+import itertools
 import math
 import unittest.mock
 from pathlib import Path
@@ -57,7 +58,7 @@ def test_warmup_rises_then_holds():
     schedule = train.Schedule(train.LEARNING_RATE, warmup_steps, None, None)
     rates = [schedule.at(step) for step in range(200)]
     assert rates[0] < rates[warmup_steps - 1]
-    rising = zip(rates[:warmup_steps], rates[1:warmup_steps], strict=False)
+    rising = itertools.pairwise(rates[:warmup_steps])
     assert all(later >= earlier for earlier, later in rising)
     assert all(rate == train.LEARNING_RATE for rate in rates[warmup_steps:])
     lowered = train.Schedule(1e-4, warmup_steps, None, None)
@@ -69,7 +70,7 @@ def test_rate_holds_then_falls_to_zero():
     schedule = train.Schedule(1e-3, 20, 100, 200)
     rates = [schedule.at(step) for step in range(200)]
     assert all(rate == 1e-3 for rate in rates[20:100])
-    falling = zip(rates[100:199], rates[101:200], strict=True)
+    falling = itertools.pairwise(rates[100:200])
     assert all(later < earlier for earlier, later in falling)
     assert rates[150] < 1e-3 / 2
     assert rates[198] > 0.0
@@ -287,7 +288,9 @@ def test_non_finite_step_changes_no_weight(tmp_path):
     clipped, skipped = run.optimise(total, rate=1e-3)
     assert skipped and not clipped
     after = list(run.predictor.parameters())
-    assert all(torch.equal(old, new) for old, new in zip(before, after))
+    assert all(
+        torch.equal(old, new) for old, new in zip(before, after, strict=True)
+    )
 
 
 def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
@@ -342,7 +345,9 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
 
     assert skipped and not clipped
     after = list(run.predictor.parameters())
-    assert all(torch.equal(old, new) for old, new in zip(before, after))
+    assert all(
+        torch.equal(old, new) for old, new in zip(before, after, strict=True)
+    )
 
 
 def test_resume_checks_what_it_resumes(tmp_path):
@@ -489,13 +494,15 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
     assert sum(counts) == expected_targets
     weighted = sum(
         count * by_type[f"holdout_{name}/ade_8s"]
-        for name, count in zip(type_names, counts)
+        for name, count in zip(type_names, counts, strict=True)
         if count
     )
     pooled = weighted / expected_targets
     assert pooled == pytest.approx(scalars["holdout/ade_80step"], rel=1e-5)
     after = list(run.predictor.parameters())
-    assert all(torch.equal(old, new) for old, new in zip(before, after))
+    assert all(
+        torch.equal(old, new) for old, new in zip(before, after, strict=True)
+    )
     assert run.predictor.training
 
     empty = tmp_path / "empty"
@@ -690,3 +697,74 @@ def test_plateau_recipe_is_checked(tmp_path):
     torch.save(mid_fall, mid_fall_path)
     with pytest.raises(ValueError, match="decay-epochs"):
         plateau_run(staged, mid_fall_path, holdout, "--decay-epochs", "4")
+
+
+def _skip_without_staged_data():
+    if not any(STAGED_DIRECTORY.glob("*.npz")):
+        pytest.skip(f"no staged scenarios under {STAGED_DIRECTORY}")
+
+
+def test_all_non_finite_epoch_leaves_counts_unchanged(tmp_path):
+    """An epoch whose mean loss is NaN must not advance completed epochs."""
+    _skip_without_staged_data()
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    run = training_run(staged, checkpoint_path, ANCHOR_FILE, "--epochs", "1")
+    nan_epoch = {"epoch/loss_total": float("nan")}
+
+    with (
+        unittest.mock.patch.object(train.pipeline, "batches", lambda *_: []),
+        unittest.mock.patch.object(run, "train_epoch", return_value=nan_epoch),
+    ):
+        run.run()
+
+    # The non-finite epoch keeps no weights: nothing is saved, so a resume
+    # starts from the same zero completed epochs.
+    assert run.completed_epochs == 0
+    assert not checkpoint_path.exists()
+
+
+def test_changed_staged_file_recomputes_steps_per_epoch(tmp_path):
+    """The cached step count must invalidate when file size or mtime changes."""
+    _skip_without_staged_data()
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    first = training_run(staged, checkpoint_path)
+    first.save(1)
+    path = sorted(staged.glob("*.npz"))[0]
+    before_steps = first.plan.steps_per_epoch
+    with np.load(path) as arrays:
+        saved = {name: arrays[name] for name in arrays.files}
+    saved["is_designated_target"] = np.zeros_like(saved["is_designated_target"])
+    path.unlink()
+    np.savez_compressed(path, **saved)
+    second = training_run(staged, checkpoint_path)
+    assert second.plan.steps_per_epoch != before_steps
+
+
+def test_begin_fall_writes_fall_epochs_before_epoch_ends(tmp_path):
+    """fall_epochs must survive a crash between begin_fall and epoch save."""
+    _skip_without_staged_data()
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    holdout = staged_copy(tmp_path / "holdout", 2, 1)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    run = plateau_run(staged, checkpoint_path, holdout)
+    scripted_run(run, [2.0, 2.0, 2.0])
+    branch = train.branch_path(checkpoint_path)
+    resumed = plateau_run(staged, branch, holdout)
+
+    def epoch_only(*_args, **_kwargs):
+        resumed.begin_fall(resumed.completed_epochs)
+        raise RuntimeError("crash mid-epoch")
+
+    with (
+        unittest.mock.patch.object(train.pipeline, "batches", lambda *_: []),
+        unittest.mock.patch.object(
+            resumed, "train_epoch", side_effect=epoch_only
+        ),
+        pytest.raises(RuntimeError, match="crash"),
+    ):
+        resumed.run()
+
+    stored = torch.load(branch, weights_only=False)
+    assert stored["plateau"]["fall_epochs"] == resumed.arguments.decay_epochs

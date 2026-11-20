@@ -1,12 +1,14 @@
+[project]
+requires-python = ">=3.12"
+
 [tool.black]
 line-length = 80
 skip-magic-trailing-comma = true
+target-version = ["py312"]
 
 [tool.ruff]
 line-length = 80
-# The scorer container runs Python 3.8, the oldest interpreter the tree
-# must import on.
-target-version = "py38"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = [

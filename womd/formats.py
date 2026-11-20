@@ -214,7 +214,9 @@ class Submission(NamedTuple):
         confidence_sums = self.confidences.sum(axis=1)
         if not np.allclose(confidence_sums, 1.0, atol=CONFIDENCE_SUM_TOLERANCE):
             problems.append("confidences that do not sum to 1")
-        targets = set(zip(self.scenario_id.tolist(), self.track_id.tolist()))
+        targets = set(
+            zip(self.scenario_id.tolist(), self.track_id.tolist(), strict=True)
+        )
         if len(targets) != target_count:
             problems.append(f"{target_count - len(targets)} repeated targets")
         if problems:

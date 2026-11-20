@@ -8,7 +8,7 @@ so a fast agent sees far ahead and a slow one sees around itself.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, Union
+from typing import Any, NamedTuple
 
 import numpy as np
 from numpy import ndarray
@@ -28,7 +28,7 @@ CHUNK_SLOTS = 256
 BOUND_SLACK_METRES = 0.01
 
 
-TrackSource = Union[StagedFile, TrackArrays]
+TrackSource = StagedFile | TrackArrays
 
 
 def eligible_tracks(scenario: TrackSource, designated_only: bool) -> ndarray:
@@ -257,15 +257,14 @@ class ScenePath(NamedTuple):
     travel: ndarray  # (2,) metres
 
 
-def nearest_agents(scenario: StagedFile, path: ScenePath, target: int):
+def nearest_agents(scenario: StagedFile, path: ScenePath, target: int, latest):
     """The target, then up to AGENT_SLOTS - 1 other tracks with a valid history
     step, nearest first by their last valid position to the target's path.
+    latest holds every track's last valid position (tracks, 2), computed
+    once per scene by last_valid_positions.
     """
-    history_valid = scenario.track_valid[:, HISTORY]
-    history = scenario.track_rows[:, HISTORY]
-    positions = last_valid_positions(history, history_valid)
-    distances = segment_distance(positions - path.start, path.travel)
-    is_candidate = history_valid.any(axis=1)
+    distances = segment_distance(latest - path.start, path.travel)
+    is_candidate = scenario.track_valid[:, HISTORY].any(axis=1)
     is_candidate[target] = False
     others = np.flatnonzero(is_candidate)
     nearest_first = others[np.argsort(distances[others], kind="stable")]
@@ -310,15 +309,16 @@ def chunks_that_can_be_nearest(chunks: SceneChunks, path: ScenePath):
     return np.flatnonzero(nearest <= cutoff + BOUND_SLACK_METRES)
 
 
-def target_inputs(scenario, chunks: SceneChunks, target: int) -> TargetInputs:
+def target_inputs(scenario, chunks: SceneChunks, target: int, latest):
     """One target's inputs, everything moved into its frame at the current
-    step and padded to AGENT_SLOTS agents and CHUNK_SLOTS chunks.
+    step and padded to AGENT_SLOTS agents and CHUNK_SLOTS chunks. latest is
+    every track's last valid position (tracks, 2), shared by all targets.
     """
     now = scenario.track_rows[target, layout.CURRENT_STEP_INDEX]
     travel = now[layout.AGENT_VELOCITY] * layout.FUTURE_HORIZON_SECONDS
     path = ScenePath(now[layout.AGENT_POSITION], travel)
     frame = agent_frame(scenario.track_rows[target])
-    agents = nearest_agents(scenario, path, target)
+    agents = nearest_agents(scenario, path, target, latest)
     history = rows_to_frame(scenario.track_rows[agents][:, HISTORY], frame)
     own_track = rows_to_frame(scenario.track_rows[target], frame)
     chosen = nearest_chunks(chunks, path)
@@ -345,7 +345,12 @@ def scene_inputs(scenario: StagedFile, targets: ndarray) -> TargetInputs:
     if len(targets) == 0:
         raise ValueError(f"{scenario.scenario_id}: no targets to stack")
     chunks = scene_chunks(scenario)
+    history_valid = scenario.track_valid[:, HISTORY]
+    history = scenario.track_rows[:, HISTORY]
+    agent_positions = last_valid_positions(history, history_valid)
     per_target = []
     for target in targets:
-        per_target.append(target_inputs(scenario, chunks, int(target)))
-    return TargetInputs(*map(np.stack, zip(*per_target)))
+        per_target.append(
+            target_inputs(scenario, chunks, int(target), agent_positions)
+        )
+    return TargetInputs(*map(np.stack, zip(*per_target, strict=True)))

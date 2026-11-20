@@ -399,7 +399,7 @@ class TrainingRun:
         print(" | ".join([heading] + printed))
         self.writer.flush()
 
-    def resume(self) -> tuple[int, EpochPlan | None]:
+    def resume(self) -> tuple[int, EpochPlan | None, dict | None]:
         """Loads the checkpoint when --resume is set and returns how many epochs
         are complete and the plan they were trained under. Falls back to the
         previous checkpoint, which a crash between save_checkpoint's two
@@ -505,9 +505,12 @@ class TrainingRun:
         measured in, read from the checkpoint when the settings match.
         """
         settings = self.batch_settings(0)
-        names = "\n".join(path.name for path in self.all_paths).encode()
+        stat_lines = []
+        for path in self.all_paths:
+            stat = path.stat()
+            stat_lines.append(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}")
         settings_now = (
-            hashlib.sha256(names).hexdigest(),
+            hashlib.sha256("\n".join(stat_lines).encode()).hexdigest(),
             self.process_count,
             settings.worker_count,
             settings.batch_size,
@@ -617,7 +620,7 @@ class TrainingRun:
                 rounds = self.trainer(batch)
                 losses = loss.round_loss_terms(rounds, batch)
             predicted = rounds[-1]
-            global_step = steps_before + progress.batch_count
+            global_step = steps_before + progress.finite_batch_count
             rate = self.schedule.at(global_step)
             clipped, skipped = self.optimise(losses.total, rate)
             loss_is_finite = progress.record(losses, clipped, skipped)
@@ -663,6 +666,7 @@ class TrainingRun:
         if state.fall_epochs is None and epoch_index >= state.flat_epochs:
             fall = self.arguments.decay_epochs
             self.plateau = state._replace(fall_epochs=fall)
+            self.save(self.completed_epochs)
 
     def advance_plateau(self, epoch: int, holdout_ade: float) -> bool:
         """Folds a finished epoch's held-out minADE into the plateau state;
