@@ -128,7 +128,7 @@ def test_crop_keeps_polyline_crossing_the_boundary():
     """A polyline that crosses the staging radius keeps its inside part and
     drops the rest.
     """
-    crossing_edge = polyline_feature("road_edge", [(-300.0, 1.0), (300.0, 1.0)])
+    crossing_edge = polyline_feature("road_edge", [(-500.0, 1.0), (300.0, 1.0)])
     scene = store.feature_in_scene(crossing_edge, WORLD_FRAME)
     assert len(scene.points) > 600.0 / layout.MAP_POINT_SPACING_METRES * 0.9
     assert len(scene.points) == len(scene.directions)
@@ -158,6 +158,22 @@ def test_crossing_codes_survive_resampling():
     assert np.flatnonzero(left_codes).tolist() == list(range(10, 31))
     assert np.all(left_codes[10:31] == 1 + 3)
     assert np.all(rows[:, layout.MAP_RIGHT_BOUNDARY_CROSSING] == 0.0)
+
+
+def test_zero_length_first_segment_uses_the_next_direction():
+    """The first dot follows the next non-degenerate segment, not the last."""
+    points = np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+    directions = store.polyline_directions(points)
+    assert np.allclose(directions[0], [1.0, 0.0])
+
+
+def test_duplicate_vertex_resamples_like_the_simplified_polyline():
+    """Repeated vertices must not flatten arc length before interpolation."""
+    clean = np.array([[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]])
+    repeated = np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 0.0], [10.0, 0.0]])
+    assert np.allclose(
+        store.resample_polyline(clean), store.resample_polyline(repeated)
+    )
 
 
 def test_feature_row_layout_is_pinned():

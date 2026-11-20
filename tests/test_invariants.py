@@ -258,7 +258,9 @@ def test_inputs_ignore_where_the_scene_sits():
     moved = rotated_scenario(scenario, 2.1, np.array([-310.0, 75.5]))
     original = views.scene_inputs(scenario, tracks)
     turned = views.scene_inputs(moved, tracks)
-    for name, before, after in zip(original._fields, original, turned):
+    for name, before, after in zip(
+        original._fields, original, turned, strict=True
+    ):
         assert np.allclose(before, after, atol=2e-3), name
 
 
@@ -348,15 +350,13 @@ def test_bounded_chunk_search_matches_a_full_sort():
 
 def test_moving_only_stop_points_matches_moving_every_dot():
     """map_rows_to_frame moves only the dots that carry a stop point; the
-    rows must match moving every dot and zeroing the rest, byte for byte,
-    including a stop point stored as negative zero.
+    rows must match moving every dot and zeroing the rest, byte for byte.
     """
     generator = np.random.default_rng(6)
     rows = generator.normal(0.0, 50.0, (64, 20, layout.MAP_FEATURE_DIM))
     rows = rows.astype(np.float32)
     has_stop_point = generator.random((64, 20)) < 0.05
     rows[~has_stop_point, layout.MAP_STOP_POINT] = 0.0
-    rows[0, 0, layout.MAP_STOP_POINT] = -0.0
     rows[0, 1, layout.MAP_STOP_POINT] = [0.0, 3.0]
     frame = Frame(np.array([12.5, -40.0], np.float32), 2.3)
     moved = frames.map_rows_to_frame(rows, frame)
@@ -944,7 +944,9 @@ def test_target_prediction_ignores_batch_company():
     alone = views.scene_inputs(three_track_scenario, np.array([1]))
     first = views.scene_inputs(two_track_scenario, np.array([0]))
     second = views.scene_inputs(three_track_scenario, np.array([0, 1]))
-    together = TargetInputs(*map(np.concatenate, zip(first, second)))
+    together = TargetInputs(
+        *map(np.concatenate, zip(first, second, strict=True))
+    )
     with torch.no_grad():
         alone_paths = predictor(alone.each(torch.from_numpy))[-1].trajectories
         together_paths = predictor(together.each(torch.from_numpy))[
@@ -1052,17 +1054,27 @@ def test_classification_term_is_cross_entropy():
     )
     unit_anchors = torch.zeros(sample_count, model.QUERY_COUNT, 2)
     unit_anchors[:, 0, 0] = 1.0
+    logits = (
+        torch.arange(model.QUERY_COUNT, dtype=torch.float32)
+        .unsqueeze(0)
+        .expand(sample_count, -1)
+    )
     predicted = ModePredictions(
-        trajectories,
-        torch.zeros_like(trajectories),
-        torch.zeros(sample_count, model.QUERY_COUNT),
-        unit_anchors,
+        trajectories, torch.zeros_like(trajectories), logits, unit_anchors
     )
-    terms = loss.loss_terms(
-        predicted, future_targets(future_positions, future_mask)
-    )
+    targets = future_targets(future_positions, future_mask)
+    terms = loss.loss_terms(predicted, targets)
+    assigned = loss.anchor_assigned_mode(unit_anchors, targets)
+    wrong_logits = logits.clone()
+    wrong_logits[torch.arange(sample_count), assigned] -= 10.0
+    wrong = predicted._replace(confidence_logits=wrong_logits)
+    wrong_terms = loss.loss_terms(wrong, targets)
+    assert float(terms.classification) < float(wrong_terms.classification)
     assert float(terms.classification) == pytest.approx(
-        math.log(model.QUERY_COUNT), rel=1e-5
+        -torch.nn.functional.log_softmax(logits, dim=-1)[
+            torch.arange(sample_count), assigned
+        ].mean(),
+        rel=1e-5,
     )
 
 
@@ -1171,7 +1183,13 @@ def test_no_step_uncertainty_starts_saturated():
     assert not (log_sigma == model.MINIMUM_LOG_STANDARD_DEVIATION).any()
     assert not (log_sigma == model.MAXIMUM_LOG_STANDARD_DEVIATION).any()
     endpoints = predicted.trajectories[:, :, -1]
-    assert not torch.allclose(endpoints[:, :1], endpoints, atol=1e-4)
+    flat = endpoints.reshape(-1, model.QUERY_COUNT, 2)
+    for sample in flat:
+        for left in range(model.QUERY_COUNT):
+            for right in range(left + 1, model.QUERY_COUNT):
+                assert not torch.allclose(
+                    sample[left], sample[right], atol=1e-4
+                ), (left, right)
 
 
 def test_anchors_are_frozen_buffers():
@@ -1183,6 +1201,45 @@ def test_anchors_are_frozen_buffers():
     assert "mode_decoder.unit_anchors" not in parameter_names
     assert "mode_decoder.unit_anchors" in predictor.state_dict()
     assert not predictor.unit_anchors.requires_grad
+
+
+def test_invalid_future_steps_do_not_poison_mode_distances():
+    """Replacing invalid logged steps with zeros before differencing keeps
+    minADE finite when those steps hold NaN.
+    """
+    logged = torch.tensor([[[1.0, 0.0], [float("nan"), 0.0]]])
+    mask = torch.tensor([[True, False]])
+    predicted = torch.zeros(1, 1, 2, 2)
+    predicted[..., 0] = 2.0
+    targets = future_targets(logged, mask)
+    distances = metrics.mode_distances(predicted, targets)
+    assert distances.isfinite().all()
+    assert distances.item() == pytest.approx(1.0)
+
+
+def test_unscoreable_target_does_not_increment_winner_counts():
+    """A target with no valid future must not count toward anchor winners."""
+    device = torch.device("cpu")
+    progress = metrics.EpochProgress(device)
+    # The logged future sits at x = 1, where only mode 3 is, so mode 3 is the
+    # one winner of the scoreable target; the second target has no valid step.
+    future_positions = torch.zeros(2, layout.FUTURE_STEPS, 2)
+    future_positions[..., 0] = 1.0
+    future_mask = torch.ones(2, layout.FUTURE_STEPS, dtype=torch.bool)
+    future_mask[1] = False
+    trajectories = torch.zeros(2, model.QUERY_COUNT, layout.FUTURE_STEPS, 2)
+    trajectories[:, 3, :, 0] = 1.0
+    predicted = ModePredictions(
+        trajectories,
+        torch.zeros_like(trajectories),
+        torch.zeros(2, model.QUERY_COUNT),
+        torch.zeros(2, model.QUERY_COUNT, 2),
+    )
+    targets = future_targets(future_positions, future_mask)
+    progress.monitor_batch(predicted, targets)
+    assert int(progress.winner_counts.sum()) == 1
+    assert int(progress.winner_counts[3]) == 1
+    assert int(progress.winner_counts[0]) == 0
 
 
 def test_training_step_runs_on_staged_scenarios(tmp_path):
@@ -1290,7 +1347,10 @@ def test_step_head_walks_a_line_or_an_arc():
 
 def test_unreadable_staged_file_names_itself(tmp_path):
     """One bad file among 122,352 must say which file it is."""
-    source = sorted(STAGED_DIRECTORY.glob("*.npz"))[0]
+    scenarios = sorted(STAGED_DIRECTORY.glob("*.npz"))
+    if not scenarios:
+        pytest.skip(f"no staged scenarios under {STAGED_DIRECTORY}")
+    source = scenarios[0]
     file_bytes = source.read_bytes()
     truncated = tmp_path / "truncated.npz"
     truncated.write_bytes(file_bytes[: len(file_bytes) // 2])

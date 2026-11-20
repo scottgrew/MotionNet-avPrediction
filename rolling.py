@@ -78,7 +78,9 @@ def min_fde_metres(shifted, tracks: ndarray, kept: Kept, horizon: int):
     submission_slot = layout.SUBMISSION_FUTURE_INDICES.index(future_index)
     horizon_step = layout.CURRENT_STEP_INDEX + horizon
     errors = []
-    for track_index, paths in zip(tracks, kept.trajectories.numpy()):
+    for track_index, paths in zip(
+        tracks, kept.trajectories.numpy(), strict=True
+    ):
         if not shifted.track_valid[track_index, horizon_step]:
             continue
         logged = shifted.track_rows[
@@ -210,7 +212,7 @@ def write_scene(scenario, predict: Predict, output_path: Path) -> float:
         if topic in error_topics:
             channel.log(json.dumps(message).encode(), log_time=log_time)
         else:
-            channel.log(message, log_time=log_time)
+            channel.log(message.message, log_time=log_time)
     writer.close()
     return time.perf_counter() - start
 

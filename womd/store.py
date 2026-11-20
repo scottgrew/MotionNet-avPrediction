@@ -137,6 +137,19 @@ def feature_points(feature: MapFeature) -> np.ndarray | None:
     return np.array([[point.x, point.y] for point in raw_points])
 
 
+def without_consecutive_duplicates(points: np.ndarray) -> np.ndarray:
+    """Drops repeated vertices so arc length along the polyline is strictly
+    increasing before interpolation.
+    """
+    if len(points) < 2:
+        return points
+    keep = [0]
+    for index in range(1, len(points)):
+        if not np.array_equal(points[index], points[keep[-1]]):
+            keep.append(index)
+    return points[keep]
+
+
 def arc_lengths(points: np.ndarray) -> np.ndarray:
     """Cumulative arc length along a polyline, starting at 0."""
     segment_lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
@@ -155,6 +168,9 @@ def resample_polyline(points: np.ndarray) -> np.ndarray:
     """
     if len(points) < 2:
         return points
+    points = without_consecutive_duplicates(points)
+    if len(points) < 2:
+        return points[:1]
     lengths = arc_lengths(points)
     if lengths[-1] == 0.0:
         return points[:1]
@@ -176,7 +192,10 @@ def polyline_directions(points: np.ndarray) -> np.ndarray:
     step_lengths[zero_steps] = 1.0
     directions = steps / step_lengths
     for zero_step in zero_steps:
-        directions[zero_step] = directions[zero_step - 1]
+        if zero_step + 1 < len(directions):
+            directions[zero_step] = directions[zero_step + 1]
+        elif zero_step > 0:
+            directions[zero_step] = directions[zero_step - 1]
     return np.concatenate([directions, directions[-1:]])
 
 

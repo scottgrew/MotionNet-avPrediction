@@ -6,7 +6,7 @@ future each through a transformer decoder.
 
 from __future__ import annotations
 
-from typing import List, NamedTuple
+from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
@@ -58,7 +58,7 @@ class ModePredictions(NamedTuple):
     anchors: Tensor  # (batch, 54, 2)
 
 
-RoundPredictions = List[ModePredictions]
+RoundPredictions = list[ModePredictions]
 
 
 class Memory(NamedTuple):

@@ -73,7 +73,9 @@ def submission(predict: Predict, staged: Path, select: Select) -> Submission:
             continue
         kept = predict_scene(predict, scenario, tracks)
         kept_paths = kept.trajectories.numpy()
-        kept_rows = zip(tracks, kept_paths, kept.confidences.numpy())
+        kept_rows = zip(
+            tracks, kept_paths, kept.confidences.numpy(), strict=True
+        )
         for track_index, paths, scores in kept_rows:
             frame = frames.agent_frame(scenario.track_rows[track_index])
             world = frames.to_world(paths, frame, scenario.scene_frame)

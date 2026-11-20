@@ -347,7 +347,9 @@ class FieldComparison:
                     f" ours={len(ours)} theirs={len(theirs)}"
                 )
             count = 0
-            for index, (mine, other) in enumerate(zip(ours, theirs)):
+            for index, (mine, other) in enumerate(
+                zip(ours, theirs, strict=True)
+            ):
                 count += self.disagreements(mine, other, f"{path}[{index}]")
             return count
         if fields_disagree(ours, theirs):
@@ -404,7 +406,7 @@ def run_check_reader(shard_path: Path, sample_count: int) -> None:
         )
     disagreement_count = 0
     for index, (ours, theirs) in enumerate(
-        zip(ours_scenarios, theirs_scenarios)
+        zip(ours_scenarios, theirs_scenarios, strict=True)
     ):
         disagreement_count += FieldComparison(index).disagreements(
             ours, theirs, ""

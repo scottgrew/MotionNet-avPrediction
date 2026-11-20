@@ -5,11 +5,13 @@ from collections import Counter
 import numpy as np
 import pytest
 import torch
+from foxglove import messages
 from test_invariants import two_lane_signal_scenario
 
+import live
 import submit
 from rolling import min_fde_metres, recording, truth_paths
-from womd import layout, views
+from womd import layout, store, views
 from womd.formats import StagedFile
 from womd.pruning import SubmittedModes
 
@@ -170,3 +172,20 @@ def test_truth_uses_valid_steps_only():
     (path,) = truth_paths(scenario, np.array([0]), layout.CURRENT_STEP_INDEX)
     expected = [step for step in range(10, layout.TOTAL_STEPS) if step != gap]
     assert path[:, 0].tolist() == expected
+
+
+def test_empty_staged_map_builds_its_layer():
+    """A scene with no map rows must still publish an empty map entity."""
+    history = go_signal_history()
+    base = two_lane_signal_scenario(2, history)
+    empty = store.empty_staged_map()
+    scenario = base._replace(
+        map_rows=empty.map_rows,
+        feature_lengths=empty.feature_lengths,
+        feature_ids=empty.feature_ids,
+        polyline_signal_histories=empty.polyline_signal_histories,
+        feature_is_interpolating=empty.feature_is_interpolating,
+    )
+    update = live.map_update(scenario, messages.Timestamp(sec=0, nsec=0))
+    assert len(update.entities) == 1
+    assert update.entities[0].id == "map"

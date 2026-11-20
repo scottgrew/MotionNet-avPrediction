@@ -14,7 +14,7 @@ import torch
 from torch import Tensor
 
 from womd import layout
-from womd.loss import LossTerms, mean_over_valid_steps
+from womd.loss import LossTerms, mean_over_valid_steps, observed_future
 from womd.model import QUERY_COUNT, ModePredictions
 from womd.pruning import prune_modes
 from womd.views import TargetInputs
@@ -38,7 +38,7 @@ def mean_or_nan(total: Tensor | float, count: Tensor | int) -> float:
 
 def mode_distances(trajectories: Tensor, targets: TargetInputs) -> Tensor:
     """Each mode's mean distance to the logged future over its valid steps."""
-    logged = targets.future_positions.unsqueeze(1)
+    logged = observed_future(targets).unsqueeze(1)
     step_distances = (trajectories - logged).norm(dim=-1)
     return mean_over_valid_steps(step_distances, targets.future_mask)
 
@@ -87,14 +87,16 @@ class EpochProgress:
         """Counts the batch's samples and closest modes, and on every
         LOG_EVERY_BATCHES-th batch adds it to the pruned minADE and minFDE.
         """
-        self.sample_count += targets.agent_history.shape[0]
+        self.sample_count += targets.future_positions.shape[0]
         detached = (tensor.detach().float() for tensor in predicted)
         predicted = ModePredictions(*detached)
         with torch.no_grad():
             distances = mode_distances(predicted.trajectories, targets)
             winners = distances.argmin(dim=1)
+            has_valid_step = targets.future_mask.any(dim=-1)
+            counted = winners[has_valid_step]
             self.winner_counts.scatter_add_(
-                0, winners, torch.ones_like(winners)
+                0, counted, torch.ones_like(counted)
             )
             if self.batch_count % LOG_EVERY_BATCHES == 0:
                 self.add_kept_mode_errors(predicted, targets)
@@ -128,7 +130,7 @@ class EpochProgress:
         if self.finite_batch_count == 0:
             return dict.fromkeys(names, math.nan)
         means = self.loss_sums / self.finite_batch_count
-        return dict(zip(names, means.tolist()))
+        return dict(zip(names, means.tolist(), strict=True))
 
     def health_scalars(self) -> Scalars:
         return {
