@@ -36,11 +36,12 @@ def map_coefficients(
 ) -> Tensor:
     """The MAP coefficients (..., K) of futures (..., 80, 2) observed where
     mask (..., 80) is true, under the whitened basis's unit Gaussian prior:
-    (AᵀMA + λI)⁻¹ AᵀM(y - μ), with A = componentsᵀ · diag(√variances) and
-    λ = OBSERVATION_SIGMA². Fully observed, AᵀA = diag(variances), so each
-    coefficient is the projection times variance / (variance + λ): shrunk
-    only where a component's variance is near λ. With no observed step it
-    is 0, the prior mean."""
+    (A^T M A + lambda I)^-1 A^T M (y - mu), with
+    A = components^T diag(sqrt(variances)) and lambda = OBSERVATION_SIGMA^2.
+    Fully observed, A^T A = diag(variances), so each coefficient is the
+    projection times variance / (variance + lambda): shrunk only where a
+    component's variance is near lambda. With no observed step it is 0, the
+    prior mean."""
     step_count = layout.FUTURE_STEPS
     flat_dimension = step_count * 2
     scales = basis.variances.sqrt()
