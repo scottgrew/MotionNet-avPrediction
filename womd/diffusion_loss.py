@@ -78,6 +78,26 @@ def decode_positions(basis: TrajectoryBasis, coefficients: Tensor) -> Tensor:
     return flat.reshape(*coefficients.shape[:-1], step_count, 2)
 
 
+def per_sample_trajectory_loss(
+    denoised: Tensor,
+    target_positions: Tensor,
+    valid: Tensor,
+    basis: TrajectoryBasis,
+    sigma: Tensor,
+) -> Tensor:
+    """Weighted squared error on valid steps of decoded positions, one value
+    per (target, sample): denoised (B, S, K), target_positions (B, 80, 2),
+    valid (B, 80), sigma (B, S) -> (B, S)."""
+    predicted = decode_positions(basis, denoised)
+    truth = target_positions.unsqueeze(1)
+    step_error = (predicted - truth).square().sum(dim=-1)
+    mask = valid.unsqueeze(1).to(step_error.dtype)
+    weight = edm.loss_weight(sigma, SIGMA_DATA).unsqueeze(-1)
+    weighted = step_error * mask * weight
+    valid_count = mask.sum(dim=-1).clamp_min(1.0)
+    return weighted.sum(dim=-1) / valid_count
+
+
 def trajectory_loss(
     denoised: Tensor,
     target_positions: Tensor,
@@ -90,12 +110,6 @@ def trajectory_loss(
     The loss is in position space because unobserved steps are masked where
     they occur; a coefficient vector cannot express per-step missing data.
     """
-    predicted = decode_positions(basis, denoised)
-    truth = target_positions.unsqueeze(1)
-    step_error = (predicted - truth).square().sum(dim=-1)
-    mask = valid.unsqueeze(1).to(step_error.dtype)
-    weight = edm.loss_weight(sigma, SIGMA_DATA).unsqueeze(-1)
-    weighted = step_error * mask * weight
-    valid_count = mask.sum(dim=-1).clamp_min(1.0)
-    per_sample = weighted.sum(dim=-1) / valid_count
-    return per_sample.mean()
+    return per_sample_trajectory_loss(
+        denoised, target_positions, valid, basis, sigma
+    ).mean()
