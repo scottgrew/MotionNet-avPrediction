@@ -30,6 +30,7 @@ from womd import (
     pipeline,
     pruning,
     store,
+    training_task,
     views,
 )
 from womd.frames import Frame
@@ -1254,7 +1255,7 @@ def test_training_step_runs_on_staged_scenarios(tmp_path):
         reference_implementations.unit_anchor_offsets_per_type()
     )
     optimizer = torch.optim.AdamW(
-        train.parameter_groups(predictor), lr=train.LEARNING_RATE
+        training_task.weight_decay_groups(predictor), lr=train.LEARNING_RATE
     )
     batch = next(iter(pipeline.batches(scenario_paths, TWO_STAGED_SCENARIOS)))
     predicted = predictor(batch)[-1]

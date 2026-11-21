@@ -23,47 +23,29 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
-from torch import Tensor, distributed, nn
+from torch import Tensor, distributed
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
-from womd import layout, loss, pipeline
+from womd import layout, pipeline
 from womd.checkpoint import (
-    ANCHORS_KEY,
     GradScaler,
-    check_model_state,
-    load_anchor_file,
     load_checkpoint,
     previous_path,
     save_checkpoint,
 )
-from womd.metrics import (
-    LOG_EVERY_BATCHES,
-    EpochProgress,
-    Scalars,
-    TypeHorizonErrors,
-    mean_or_nan,
-)
-from womd.model import MotionPredictor
+from womd.metrics import LOG_EVERY_BATCHES, EpochProgress, Scalars
+from womd.motionnet_task import MotionNetTask
 from womd.pipeline import BatchSettings
-from womd.pruning import prune_modes
+from womd.training_task import HoldoutScores
 from womd.views import TargetInputs
 
-# The peak learning rate unless --learning-rate sets another, and
-# AdamW's own default weight decay.
+# The peak learning rate unless --learning-rate sets another.
 LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 0.01
 SECONDS_PER_HOUR = 3600
 STACK_DUMP_SECONDS = 1800
 
 Batches = Iterable[TargetInputs]
-
-
-class HoldoutScores(NamedTuple):
-    """The held-out pass's pooled table and its per-type, per-horizon one."""
-
-    overall: Scalars
-    by_type: Scalars
 
 
 class EpochPlan(NamedTuple):
@@ -155,19 +137,6 @@ class PlateauRule(NamedTuple):
             epochs_without_improvement=waiting,
             flat_epochs=epoch if ends else None,
         )
-
-
-def parameter_groups(predictor: nn.Module) -> list[dict[str, Any]]:
-    """Splits parameters so weight decay applies to matrices only, not to
-    biases or norms.
-    """
-    parameters = list(predictor.parameters())
-    decayed = [parameter for parameter in parameters if parameter.ndim >= 2]
-    undecayed = [parameter for parameter in parameters if parameter.ndim < 2]
-    return [
-        {"params": decayed, "weight_decay": WEIGHT_DECAY},
-        {"params": undecayed, "weight_decay": 0.0},
-    ]
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -276,18 +245,17 @@ class TrainingRun:
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             distributed.init_process_group(backend)
         torch.manual_seed(arguments.seed)
-        anchors = load_anchor_file(arguments.anchors)
-        self.predictor = MotionPredictor(anchors).to(self.device)
+        self.task = MotionNetTask(arguments.anchors, self.device)
         # DDP averages every gradient across the processes; with one
         # process the model is trained directly.
-        self.trainer = self.predictor
+        self.trainer = self.task.network
         if self.process_count > 1:
             on_gpu = self.device.type == "cuda"
             device_ids = [local_rank] if on_gpu else None
             self.trainer = DistributedDataParallel(
-                self.predictor, device_ids=device_ids
+                self.task.network, device_ids=device_ids
             )
-        groups = parameter_groups(self.predictor)
+        groups = self.task.parameter_groups()
         self.optimizer = torch.optim.AdamW(groups, lr=arguments.learning_rate)
         scaling = arguments.mixed_precision and self.device.type == "cuda"
         self.scaler = GradScaler(enabled=scaling)
@@ -338,35 +306,7 @@ class TrainingRun:
             seed=0,
             designated_only=True,
         )
-        progress = EpochProgress(self.device)
-        by_type = TypeHorizonErrors()
-        self.predictor.eval()
-        with torch.no_grad():
-            for host_batch in pipeline.batches(self.holdout_paths, settings):
-                batch = host_batch.each(lambda array: array.to(self.device))
-                rounds = self.predictor(batch)
-                progress.record(
-                    loss.round_loss_terms(rounds, batch), False, False
-                )
-                progress.sample_count += batch.agent_history.shape[0]
-                final = rounds[-1]
-                kept = prune_modes(
-                    final.trajectories, final.confidence_logits
-                ).trajectories
-                progress.add_pruned_errors(kept, batch)
-                by_type.add(kept, batch)
-        self.predictor.train()
-        overall = {
-            **progress.loss_means("holdout/loss_"),
-            "holdout/ade_80step": mean_or_nan(
-                progress.ade_sum, progress.ade_count
-            ),
-            "holdout/fde_80step": mean_or_nan(
-                progress.fde_sum, progress.fde_count
-            ),
-            "holdout/targets": progress.sample_count,
-        }
-        return HoldoutScores(overall, by_type.scalars("holdout_"))
+        return self.task.holdout(self.holdout_paths, settings, self.device)
 
     def main_decides(self, decision: bool) -> bool:
         """The main process's decision, sent to every process, so all of them
@@ -427,15 +367,8 @@ class TrainingRun:
                 " designated targets; start a fresh run instead"
             )
         model_state = checkpoint["model_state"]
-        check_model_state(self.predictor, model_state, path)
-        stored_anchors = model_state[ANCHORS_KEY].to(self.device)
-        given_anchors = self.predictor.state_dict()[ANCHORS_KEY]
-        if not torch.equal(stored_anchors, given_anchors):
-            raise ValueError(
-                f"{path} was trained with other anchors than"
-                f" {self.arguments.anchors}; resume with the anchors it holds"
-            )
-        self.predictor.load_state_dict(model_state)
+        self.task.check_resume(model_state, path)
+        self.task.network.load_state_dict(model_state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state"])
         self.scaler.load_state_dict(checkpoint["gradient_scaler_state"])
         completed = checkpoint["completed_epochs"]
@@ -556,7 +489,7 @@ class TrainingRun:
         if not self.is_main:
             return
         destination = path or self.arguments.checkpoint_path
-        model_state = self.predictor.state_dict()
+        model_state = self.task.network.state_dict()
         state = {
             "model_state": model_state,
             "optimizer_state": self.optimizer.state_dict(),
@@ -583,7 +516,7 @@ class TrainingRun:
         self.optimizer.zero_grad()
         self.scaler.scale(total).backward()
         self.scaler.unscale_(self.optimizer)
-        parameters = self.predictor.parameters()
+        parameters = self.task.network.parameters()
         gradient_norm = torch.nn.utils.clip_grad_norm_(parameters, clip)
         # A disabled scaler steps on any gradient, so a non-finite one is
         # skipped here instead.
@@ -617,14 +550,12 @@ class TrainingRun:
                 lambda array: array.to(self.device, non_blocking=True)
             )
             with torch.amp.autocast(self.device.type, enabled=mixed_precision):
-                rounds = self.trainer(batch)
-                losses = loss.round_loss_terms(rounds, batch)
-            predicted = rounds[-1]
+                result = self.task.batch_result(self.trainer, batch)
             global_step = steps_before + progress.finite_batch_count
             rate = self.schedule.at(global_step)
-            clipped, skipped = self.optimise(losses.total, rate)
-            loss_is_finite = progress.record(losses, clipped, skipped)
-            progress.monitor_batch(predicted, batch)
+            clipped, skipped = self.optimise(result.losses.total, rate)
+            loss_is_finite = progress.record(result.losses, clipped, skipped)
+            self.task.monitor(progress, result, batch)
 
             if progress.batch_count % LOG_EVERY_BATCHES == 0:
                 heading = f"  batch {progress.batch_count}"
@@ -722,7 +653,7 @@ class TrainingRun:
             holdout_ade = math.nan
             if self.holdout_paths and self.is_main:
                 holdout = self.evaluate_holdout()
-                holdout_ade = holdout.overall["holdout/ade_80step"]
+                holdout_ade = holdout.overall[self.task.holdout_metric]
                 heading = f"held-out after epoch {epoch_index + 1}"
                 self.report(heading, holdout.overall, epoch_index + 1)
                 heading = f"held-out by type after epoch {epoch_index + 1}"

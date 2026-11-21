@@ -13,11 +13,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from reference_implementations import unit_anchor_offsets_per_type
 
 import train
 from womd import checkpoint, formats, layout, loss, model
-from womd.model import MotionPredictor
+from womd.motionnet_task import MotionNetTask
+from womd.training_task import HoldoutScores
 from womd.views import TargetInputs
 
 KERNEL_PATH = (
@@ -102,9 +102,10 @@ def test_checkpoint_round_trips(tmp_path):
 def test_one_training_step_runs_end_to_end():
     """Forward, loss, backward and optimiser step."""
     torch.manual_seed(0)
-    predictor = MotionPredictor(unit_anchor_offsets_per_type())
+    task = MotionNetTask(ANCHOR_FILE, torch.device("cpu"))
+    predictor = task.network
     optimizer = torch.optim.AdamW(
-        train.parameter_groups(predictor), lr=train.LEARNING_RATE
+        task.parameter_groups(), lr=train.LEARNING_RATE
     )
     batch = synthetic_batch()
     total = loss.loss_terms(predictor(batch)[-1], batch).total
@@ -279,15 +280,16 @@ def test_non_finite_step_changes_no_weight(tmp_path):
     run = training_run(staged, tmp_path / "checkpoint.pt")
     assert not run.scaler.is_enabled()
     before = [
-        parameter.detach().clone() for parameter in run.predictor.parameters()
+        parameter.detach().clone()
+        for parameter in run.task.network.parameters()
     ]
     batch = synthetic_batch()
-    total = loss.loss_terms(run.predictor(batch)[-1], batch).total * float(
+    total = loss.loss_terms(run.task.network(batch)[-1], batch).total * float(
         "nan"
     )
     clipped, skipped = run.optimise(total, rate=1e-3)
     assert skipped and not clipped
-    after = list(run.predictor.parameters())
+    after = list(run.task.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
@@ -329,10 +331,11 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
 
     run.scaler = SkippingScaler()
     before = [
-        parameter.detach().clone() for parameter in run.predictor.parameters()
+        parameter.detach().clone()
+        for parameter in run.task.network.parameters()
     ]
     batch = synthetic_batch()
-    total = loss.loss_terms(run.predictor(batch)[-1], batch).total
+    total = loss.loss_terms(run.task.network(batch)[-1], batch).total
 
     def infinite_norm(_parameters, _clip, *_args, **_kwargs):
         return torch.tensor(float("inf"))
@@ -344,7 +347,7 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
         clipped, skipped = run.optimise(total, rate=1e-3)
 
     assert skipped and not clipped
-    after = list(run.predictor.parameters())
+    after = list(run.task.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
@@ -475,7 +478,8 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
         str(holdout),
     )
     before = [
-        parameter.detach().clone() for parameter in run.predictor.parameters()
+        parameter.detach().clone()
+        for parameter in run.task.network.parameters()
     ]
 
     scalars, by_type = run.evaluate_holdout()
@@ -499,11 +503,11 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
     )
     pooled = weighted / expected_targets
     assert pooled == pytest.approx(scalars["holdout/ade_80step"], rel=1e-5)
-    after = list(run.predictor.parameters())
+    after = list(run.task.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
-    assert run.predictor.training
+    assert run.task.network.training
 
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -610,7 +614,7 @@ def scripted_run(run, ade_by_epoch):
 
     def holdout():
         overall = {"holdout/ade_80step": next(scores)}
-        return train.HoldoutScores(overall, {})
+        return HoldoutScores(overall, {})
 
     patched_batches = unittest.mock.patch.object(
         train.pipeline, "batches", lambda *_: []
