@@ -48,11 +48,15 @@ class TrainingTask(Protocol):
 
     network: nn.Module  # optimised, checkpointed, wrapped in DDP by the run
     holdout_metric: str  # the held-out scalar the plateau rule reads
+    loss_names: tuple[str, ...]  # loss term field names; total first
 
     def parameter_groups(self) -> list[dict[str, Any]]:
         """The optimiser parameter groups for this task's network."""
 
-    def check_resume(self, model_state: dict, path: Path) -> None:
+    def checkpoint_extras(self) -> dict[str, Any]:
+        """Extra fields merged into the saved checkpoint under key task."""
+
+    def check_resume(self, checkpoint: dict, path: Path) -> None:
         """Refuses a checkpoint whose weights do not match this task."""
 
     def batch_result(

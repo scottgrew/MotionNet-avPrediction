@@ -22,6 +22,7 @@ class MotionNetTask:
     """Trains MotionPredictor with round loss and 6-mode held-out minADE."""
 
     holdout_metric = "holdout/ade_80step"
+    loss_names = loss.LossTerms._fields
 
     def __init__(self, anchors_path: Path, device: torch.device) -> None:
         self._anchors_path = anchors_path
@@ -33,8 +34,13 @@ class MotionNetTask:
         """Weight decay on matrices only (weight_decay_groups)."""
         return weight_decay_groups(self.network)
 
-    def check_resume(self, model_state: dict, path: Path) -> None:
+    def checkpoint_extras(self) -> dict[str, Any]:
+        """MotionNet checkpoints carry no task-specific fields."""
+        return {}
+
+    def check_resume(self, checkpoint: dict, path: Path) -> None:
         """Refuses weights from another code version or other anchors."""
+        model_state = checkpoint["model_state"]
         check_model_state(self.network, model_state, path)
         given_anchors = self.network.state_dict()[ANCHORS_KEY]
         stored_anchors = model_state[ANCHORS_KEY].to(given_anchors.device)
@@ -66,7 +72,7 @@ class MotionNetTask:
         then per object type at 3, 5 and 8 s. Runs in float32 and changes no
         weight.
         """
-        progress = EpochProgress(device)
+        progress = EpochProgress(device, self.loss_names)
         by_type = TypeHorizonErrors()
         self.network.eval()
         with torch.no_grad():
