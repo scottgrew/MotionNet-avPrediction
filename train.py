@@ -34,6 +34,7 @@ from womd.checkpoint import (
     previous_path,
     save_checkpoint,
 )
+from womd.diffusion_task import DiffusionSettings, DiffusionTask
 from womd.metrics import LOG_EVERY_BATCHES, EpochProgress, Scalars
 from womd.motionnet_task import MotionNetTask
 from womd.pipeline import BatchSettings
@@ -149,7 +150,16 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, required=True)
     parser.add_argument("--batch-size", type=int, required=True)
     parser.add_argument("--workers", type=int, required=True)
-    parser.add_argument("--anchors", type=Path, required=True)
+    parser.add_argument("--anchors", type=Path, default=None)
+    parser.add_argument(
+        "--task", choices=("motionnet", "diffusion"), default="motionnet"
+    )
+    parser.add_argument("--predictor-checkpoint", type=Path, default=None)
+    parser.add_argument("--basis", type=Path, default=None)
+    parser.add_argument("--coefficients", type=int, default=None)
+    parser.add_argument("--noise-draws", type=int, default=4)
+    parser.add_argument("--sampling-steps", type=int, default=18)
+    parser.add_argument("--sampled-holdout-targets", type=int, default=256)
     parser.add_argument("--checkpoint-every-seconds", type=int, required=True)
     parser.add_argument("--stop-after-seconds", type=float, required=True)
     parser.add_argument("--warmup-steps", type=int, required=True)
@@ -169,7 +179,38 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--plateau-patience", type=int, default=None)
     parser.add_argument("--plateau-min-improvement", type=float, default=None)
     parser.add_argument("--min-flat-epochs", type=int, default=None)
-    return parser.parse_args()
+    arguments = parser.parse_args()
+    validate_task_arguments(parser, arguments)
+    return arguments
+
+
+def validate_task_arguments(
+    parser: argparse.ArgumentParser, arguments: argparse.Namespace
+) -> None:
+    """Refuses inconsistent motionnet and diffusion task flags."""
+    if arguments.task == "motionnet":
+        if arguments.anchors is None:
+            parser.error("--anchors is required with --task motionnet")
+        if arguments.predictor_checkpoint is not None:
+            parser.error(
+                "--predictor-checkpoint is only used with --task diffusion"
+            )
+        if arguments.basis is not None:
+            parser.error("--basis is only used with --task diffusion")
+        if arguments.coefficients is not None:
+            parser.error("--coefficients is only used with --task diffusion")
+        return
+    missing = []
+    if arguments.predictor_checkpoint is None:
+        missing.append("--predictor-checkpoint")
+    if arguments.basis is None:
+        missing.append("--basis")
+    if arguments.coefficients is None:
+        missing.append("--coefficients")
+    if missing:
+        parser.error(f"--task diffusion requires {', '.join(missing)}")
+    if arguments.anchors is not None:
+        parser.error("--anchors is not used with --task diffusion")
 
 
 PLATEAU_OPTIONS = (
@@ -245,7 +286,22 @@ class TrainingRun:
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             distributed.init_process_group(backend)
         torch.manual_seed(arguments.seed)
-        self.task = MotionNetTask(arguments.anchors, self.device)
+        if arguments.task == "motionnet":
+            self.task = MotionNetTask(arguments.anchors, self.device)
+        else:
+            diffusion_settings = DiffusionSettings(
+                noise_draws=arguments.noise_draws,
+                sampling_steps=arguments.sampling_steps,
+                sampled_targets=arguments.sampled_holdout_targets,
+                seed=arguments.seed,
+            )
+            self.task = DiffusionTask(
+                arguments.predictor_checkpoint,
+                arguments.basis,
+                arguments.coefficients,
+                diffusion_settings,
+                self.device,
+            )
         # DDP averages every gradient across the processes; with one
         # process the model is trained directly.
         self.trainer = self.task.network

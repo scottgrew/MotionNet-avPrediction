@@ -1,0 +1,267 @@
+"""Tests for DiffusionTask and train.py's diffusion command line."""
+
+import unittest.mock
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from test_train import ANCHOR_FILE, REPOSITORY, staged_copy
+
+import train
+from womd import layout, pca, pipeline
+from womd.checkpoint import load_anchor_file, save_checkpoint
+from womd.diffusion_task import HOLDOUT_SIGMAS, DiffusionSettings, DiffusionTask
+from womd.model import MotionPredictor
+from womd.pipeline import BatchSettings
+
+STAGED_DIRECTORY = REPOSITORY / "data" / "staged"
+
+
+def _smooth_futures(count: int) -> np.ndarray:
+    steps = np.arange(layout.FUTURE_STEPS, dtype=np.float64)
+    futures = []
+    for phase in np.linspace(0.0, 2.0 * np.pi, count, endpoint=False):
+        x = np.sin(steps * 0.08 + phase)
+        y = np.cos(steps * 0.06 + 0.5 * phase)
+        futures.append(np.stack([x, y], axis=-1))
+    return np.stack(futures, axis=0)
+
+
+@pytest.fixture
+def diffusion_files(tmp_path: Path) -> dict[str, Path]:
+    """K = 8 PCA basis and a predictor checkpoint from ANCHOR_FILE."""
+    basis_path = tmp_path / "basis.npz"
+    futures = _smooth_futures(64)
+    pca.save_basis(basis_path, pca.fit_basis(futures), tmp_path)
+
+    predictor_path = tmp_path / "predictor.pt"
+    anchors = load_anchor_file(ANCHOR_FILE)
+    predictor = MotionPredictor(anchors)
+    save_checkpoint(
+        predictor_path,
+        {
+            "model_state": predictor.state_dict(),
+            "code_version": layout.STAGING_CODE_VERSION,
+        },
+    )
+    return {"basis": basis_path, "predictor": predictor_path}
+
+
+def diffusion_task(
+    diffusion_files: dict[str, Path],
+    device: torch.device,
+    settings: DiffusionSettings | None = None,
+) -> DiffusionTask:
+    if settings is None:
+        settings = DiffusionSettings(4, 18, 256, 0)
+    return DiffusionTask(
+        diffusion_files["predictor"],
+        diffusion_files["basis"],
+        8,
+        settings,
+        device,
+    )
+
+
+def _skip_without_staged_data() -> None:
+    if not any(STAGED_DIRECTORY.glob("*.npz")):
+        pytest.skip(f"no staged scenarios under {STAGED_DIRECTORY}")
+
+
+def test_batch_result_trains_denoiser_only(diffusion_files, tmp_path) -> None:
+    """Finite loss; denoiser gradients; frozen predictor unchanged."""
+    _skip_without_staged_data()
+    device = torch.device("cpu")
+    task = diffusion_task(diffusion_files, device)
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    settings = BatchSettings(4, 0, 0, 0, True)
+    batches = pipeline.batches(list(staged.glob("*.npz")), settings)
+    batch = next(iter(batches)).each(lambda array: array.to(device))
+    predictor_before = [
+        parameter.detach().clone() for parameter in task.predictor.parameters()
+    ]
+    result = task.batch_result(task.network, batch)
+    assert torch.isfinite(result.losses.total)
+    optimizer = torch.optim.AdamW(task.parameter_groups(), lr=1e-3)
+    optimizer.zero_grad()
+    result.losses.total.backward()
+    assert any(
+        parameter.grad is not None and parameter.grad.abs().sum() > 0.0
+        for parameter in task.network.parameters()
+    )
+    assert all(
+        parameter.grad is None for parameter in task.predictor.parameters()
+    )
+    optimizer.step()
+    predictor_after = list(task.predictor.parameters())
+    assert all(
+        torch.equal(before, after)
+        for before, after in zip(predictor_before, predictor_after, strict=True)
+    )
+
+
+def test_checkpoint_extras_and_resume_refuses_other_basis(
+    diffusion_files, tmp_path
+) -> None:
+    """Task hashes survive save and resume; a different basis is refused."""
+    _skip_without_staged_data()
+    device = torch.device("cpu")
+    task = diffusion_task(diffusion_files, device)
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    diffusion_training_run(
+        staged, checkpoint_path, diffusion_files, epochs="1"
+    ).run()
+    stored = torch.load(checkpoint_path, weights_only=False)
+    extras = stored["task"]
+    assert extras == task.checkpoint_extras()
+
+    resumed = diffusion_training_run(
+        staged, checkpoint_path, diffusion_files, resume="yes"
+    )
+    assert resumed.task._basis_sha256 == extras["basis_sha256"]
+
+    other_basis = tmp_path / "other_basis.npz"
+    other_futures = _smooth_futures(64)
+    generator = np.random.default_rng(99)
+    other_futures = other_futures + 0.01 * generator.standard_normal(
+        other_futures.shape
+    )
+    pca.save_basis(other_basis, pca.fit_basis(other_futures), tmp_path)
+    other_task = diffusion_task(
+        {**diffusion_files, "basis": other_basis}, device
+    )
+    with pytest.raises(ValueError, match="basis_sha256"):
+        other_task.check_resume(stored, checkpoint_path)
+
+
+def test_holdout_loss_same_at_batch_size_one_and_four(
+    diffusion_files, tmp_path
+) -> None:
+    """Held-out loss averages do not depend on batch size."""
+    _skip_without_staged_data()
+    device = torch.device("cpu")
+    holdout_settings = DiffusionSettings(4, 4, 256, 0)
+    task = diffusion_task(diffusion_files, device, holdout_settings)
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    paths = sorted(staged.glob("*.npz"))[:2]
+    one = task.holdout(paths, BatchSettings(1, 0, 0, 0, True), device)
+    four = task.holdout(paths, BatchSettings(4, 0, 0, 0, True), device)
+    keys = ["holdout/loss_total"] + [
+        f"holdout/loss_sigma_{level:.3f}" for level in HOLDOUT_SIGMAS
+    ]
+    rtol, atol = torch.finfo(torch.float32).eps, torch.finfo(torch.float32).eps
+    for key in keys:
+        torch.testing.assert_close(
+            one.overall[key], four.overall[key], rtol=rtol, atol=atol
+        )
+
+
+def test_holdout_is_deterministic_and_frozen(diffusion_files, tmp_path) -> None:
+    """Two holdout passes match; weights unchanged; sampled metrics finite."""
+    _skip_without_staged_data()
+    device = torch.device("cpu")
+    holdout_settings = DiffusionSettings(4, 4, 4, 0)
+    task = diffusion_task(diffusion_files, device, holdout_settings)
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    paths = sorted(staged.glob("*.npz"))
+    settings = BatchSettings(4, 0, 0, 0, True)
+    before = [
+        parameter.detach().clone() for parameter in task.network.parameters()
+    ]
+    first = task.holdout(paths, settings, device)
+    second = task.holdout(paths, settings, device)
+    assert first.overall == second.overall
+    after = list(task.network.parameters())
+    assert all(
+        torch.equal(old, new) for old, new in zip(before, after, strict=True)
+    )
+    assert np.isfinite(first.overall["holdout/sampled_ade_80step"])
+    expected = sum(pipeline.eligible_count(path, True) for path in paths)
+    assert first.overall["holdout/targets"] == min(4, expected)
+
+
+def diffusion_training_run(
+    staged: Path,
+    checkpoint_path: Path,
+    diffusion_files: dict[str, Path],
+    **flags: str,
+) -> train.TrainingRun:
+    command = [
+        "train.py",
+        str(staged),
+        str(checkpoint_path),
+        "--task",
+        "diffusion",
+        "--predictor-checkpoint",
+        str(diffusion_files["predictor"]),
+        "--basis",
+        str(diffusion_files["basis"]),
+        "--coefficients",
+        "8",
+        "--epochs",
+        flags.get("epochs", "2"),
+        "--batch-size",
+        "4",
+        "--workers",
+        "0",
+        "--checkpoint-every-seconds",
+        "300",
+        "--stop-after-seconds",
+        "600",
+        "--warmup-steps",
+        "3",
+        "--gradient-clip-norm",
+        "250",
+    ]
+    if flags.get("resume"):
+        command.append("--resume")
+    if extra := flags.get("extra"):
+        command.extend(extra.split())
+    with unittest.mock.patch("sys.argv", command):
+        return train.TrainingRun(train.parse_arguments())
+
+
+def test_train_py_diffusion_completes_with_task_hashes(
+    diffusion_files, tmp_path
+) -> None:
+    """One epoch via train.py leaves task extras in the checkpoint."""
+    _skip_without_staged_data()
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    diffusion_training_run(
+        staged, checkpoint_path, diffusion_files, epochs="1"
+    ).run()
+    stored = torch.load(checkpoint_path, weights_only=False)
+    task = stored["task"]
+    assert "basis_sha256" in task and "predictor_sha256" in task
+
+
+def test_motionnet_without_anchors_is_refused(tmp_path) -> None:
+    """The parser rejects --task motionnet with no --anchors."""
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    argv = [
+        "train.py",
+        str(staged),
+        str(tmp_path / "checkpoint.pt"),
+        "--epochs",
+        "1",
+        "--batch-size",
+        "4",
+        "--workers",
+        "0",
+        "--checkpoint-every-seconds",
+        "300",
+        "--stop-after-seconds",
+        "600",
+        "--warmup-steps",
+        "3",
+        "--gradient-clip-norm",
+        "250",
+        "--task",
+        "motionnet",
+    ]
+    with unittest.mock.patch("sys.argv", argv), pytest.raises(SystemExit):
+        train.parse_arguments()
