@@ -11,6 +11,7 @@ from womd import edm, layout, pca
 
 # PCA whitening makes each coefficient unit variance; EDM sigma_data is 1.
 SIGMA_DATA = 1.0
+OBSERVATION_SIGMA = 0.1  # m; prior-vs-data balance for partly observed futures
 
 
 class TrajectoryBasis(NamedTuple):
@@ -28,6 +29,43 @@ def trajectory_basis(basis: pca.FutureBasis, k: int) -> TrajectoryBasis:
         torch.tensor(basis.components[:k], dtype=torch.float32),
         torch.tensor(basis.variances[:k], dtype=torch.float32),
     )
+
+
+def map_coefficients(
+    basis: TrajectoryBasis, positions: Tensor, mask: Tensor
+) -> Tensor:
+    """The MAP coefficients (..., K) of futures (..., 80, 2) observed where
+    mask (..., 80) is true, under the whitened basis's unit Gaussian prior:
+    (AᵀMA + λI)⁻¹ AᵀM(y - μ), with A = componentsᵀ · diag(√variances) and
+    λ = OBSERVATION_SIGMA². Fully observed, AᵀA = diag(variances), so each
+    coefficient is the projection times variance / (variance + λ): shrunk
+    only where a component's variance is near λ. With no observed step it
+    is 0, the prior mean."""
+    step_count = layout.FUTURE_STEPS
+    flat_dimension = step_count * 2
+    scales = basis.variances.sqrt()
+    design = basis.components.transpose(-2, -1) * scales
+    flat = positions.reshape(*positions.shape[:-2], flat_dimension)
+    centred = flat - basis.mean
+    coordinate_mask = (
+        mask.unsqueeze(-1)
+        .expand(*mask.shape, 2)
+        .reshape(*mask.shape[:-1], flat_dimension)
+        .to(positions.dtype)
+    )
+    regularizer = OBSERVATION_SIGMA**2
+    normal_matrix = torch.einsum(
+        "dk,...d,dl->...kl", design, coordinate_mask, design
+    )
+    normal_matrix = normal_matrix + regularizer * torch.eye(
+        design.shape[-1], dtype=design.dtype, device=design.device
+    )
+    normal_vector = torch.einsum(
+        "dk,...d,...d->...k", design, coordinate_mask, centred
+    )
+    return torch.linalg.solve(
+        normal_matrix, normal_vector.unsqueeze(-1)
+    ).squeeze(-1)
 
 
 def decode_positions(basis: TrajectoryBasis, coefficients: Tensor) -> Tensor:

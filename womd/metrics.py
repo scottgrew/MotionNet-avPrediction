@@ -50,12 +50,15 @@ class EpochProgress:
     spot anchors that never win.
     """
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(
+        self, device: torch.device, loss_names: tuple[str, ...]
+    ) -> None:
         self.start = time.perf_counter()
         self.batch_count = 0
         self.finite_batch_count = 0
         self.sample_count = 0
-        self.loss_sums = np.zeros(len(LossTerms._fields))
+        self.loss_names = loss_names
+        self.loss_sums = np.zeros(len(loss_names))
         self.ade_sum = 0.0
         self.ade_count = 0
         self.fde_sum = 0.0
@@ -72,7 +75,9 @@ class EpochProgress:
         """Folds one step's losses and optimiser health into the totals and
         returns whether its total loss was finite.
         """
-        values = [float(term.detach()) for term in losses]
+        values = [
+            float(getattr(losses, name).detach()) for name in self.loss_names
+        ]
         self.batch_count += 1
         loss_is_finite = bool(np.isfinite(values).all())
         if loss_is_finite:
@@ -126,7 +131,7 @@ class EpochProgress:
         """Mean losses over the finite steps; NaN when no step was finite.
         A skipped non-finite step changed no weight, so it is left out.
         """
-        names = [prefix + name for name in LossTerms._fields]
+        names = [prefix + name for name in self.loss_names]
         if self.finite_batch_count == 0:
             return dict.fromkeys(names, math.nan)
         means = self.loss_sums / self.finite_batch_count

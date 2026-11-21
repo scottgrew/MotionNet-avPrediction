@@ -367,7 +367,7 @@ class TrainingRun:
                 " designated targets; start a fresh run instead"
             )
         model_state = checkpoint["model_state"]
-        self.task.check_resume(model_state, path)
+        self.task.check_resume(checkpoint, path)
         self.task.network.load_state_dict(model_state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state"])
         self.scaler.load_state_dict(checkpoint["gradient_scaler_state"])
@@ -500,6 +500,7 @@ class TrainingRun:
         }
         if self.plateau is not None:
             state["plateau"] = self.plateau._asdict()
+        state["task"] = self.task.checkpoint_extras()
         save_checkpoint(destination, state)
         updates_resume = destination == self.arguments.checkpoint_path
         if updates_resume:
@@ -539,7 +540,7 @@ class TrainingRun:
         the monitor for each batch, then a log line every LOG_EVERY_BATCHES
         and a checkpoint every --checkpoint-every-seconds.
         """
-        progress = EpochProgress(self.device)
+        progress = EpochProgress(self.device, self.task.loss_names)
         steps_before = epoch_index * self.plan.steps_per_epoch
         mixed_precision = self.scaler.is_enabled()
         last_checkpoint = time.perf_counter()

@@ -1221,7 +1221,7 @@ def test_invalid_future_steps_do_not_poison_mode_distances():
 def test_unscoreable_target_does_not_increment_winner_counts():
     """A target with no valid future must not count toward anchor winners."""
     device = torch.device("cpu")
-    progress = metrics.EpochProgress(device)
+    progress = metrics.EpochProgress(device, loss.LossTerms._fields)
     # The logged future sits at x = 1, where only mode 3 is, so mode 3 is the
     # one winner of the scoreable target; the second target has no valid step.
     future_positions = torch.zeros(2, layout.FUTURE_STEPS, 2)
@@ -1269,7 +1269,9 @@ def test_training_step_runs_on_staged_scenarios(tmp_path):
     ]
     assert not starved, starved
     optimizer.step()
-    progress = metrics.EpochProgress(torch.device("cpu"))
+    progress = metrics.EpochProgress(
+        torch.device("cpu"), loss.LossTerms._fields
+    )
     detached = ModePredictions(*(tensor.detach() for tensor in predicted))
     progress.add_kept_mode_errors(detached, batch)
     scalars = progress.epoch_scalars()
@@ -1448,7 +1450,9 @@ def test_errors_split_by_type_and_horizon():
     assert math.isnan(scalars["holdout_pedestrian/fde_8s"])
     assert scalars["holdout_cyclist/fde_8s"] == pytest.approx(3.0)
 
-    progress = metrics.EpochProgress(torch.device("cpu"))
+    progress = metrics.EpochProgress(
+        torch.device("cpu"), loss.LossTerms._fields
+    )
     progress.add_pruned_errors(kept, batch)
     pooled = float(progress.ade_sum / progress.ade_count)
     assert errors.pooled_ade("8s") == pytest.approx(pooled)
