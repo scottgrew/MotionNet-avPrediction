@@ -7,6 +7,7 @@ SHARDS ?= data/validation_raw/validation.tfrecord-00000-of-00150
 STAGED ?= data/staged
 STAGED_TRAINING ?= data/staged_training
 ANCHORS ?= data/training_anchors_54_8s.npz
+PCA ?= data/training_pca_basis.npz
 CHECKPOINT ?= data/run41_session2/checkpoint.pt
 PREDICTIONS ?= data/predictions.npz
 BASELINE_PREDICTIONS ?= data/constant_velocity_predictions.npz
@@ -38,7 +39,7 @@ EXPORT_SCENARIOS ?= 287
 EXPORT_THREADS ?= 4
 
 .DEFAULT_GOAL := help
-.PHONY: help install protos test check stage anchors train predict \
+.PHONY: help install protos test check stage anchors fit-pca train predict \
 	predict-nearby baseline score check-protos export live rolling
 
 help: ## list the targets
@@ -81,6 +82,9 @@ stage: womd_protos ## turn raw WOMD shards into one .npz per scenario
 
 anchors: ## fit the 54 anchors per object type on the training set
 	$(PYTHON) fit_anchors.py $(STAGED_TRAINING) $(ANCHORS)
+
+fit-pca: ## fit the future PCA basis; held-out metrics on STAGED
+	$(PYTHON) fit_pca.py $(STAGED_TRAINING) $(PCA) --held-out $(STAGED)
 
 train: ## train, resuming from the checkpoint if one exists
 	$(PYTHON) train.py $(STAGED_TRAINING) $(CHECKPOINT) \
