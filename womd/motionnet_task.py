@@ -10,7 +10,12 @@ from torch import nn
 
 from womd import loss, pipeline
 from womd.checkpoint import ANCHORS_KEY, check_model_state, load_anchor_file
-from womd.metrics import EpochProgress, TypeHorizonErrors, mean_or_nan
+from womd.metrics import (
+    NO_OPTIMISER_STEP,
+    EpochProgress,
+    TypeHorizonErrors,
+    mean_or_nan,
+)
 from womd.model import MotionPredictor
 from womd.pipeline import BatchSettings
 from womd.pruning import prune_modes
@@ -80,9 +85,10 @@ class MotionNetTask:
                 batch = host_batch.each(lambda array: array.to(device))
                 rounds = self.network(batch)
                 progress.record(
-                    loss.round_loss_terms(rounds, batch), False, False
+                    loss.round_loss_terms(rounds, batch),
+                    NO_OPTIMISER_STEP,
+                    batch.agent_history.shape[0],
                 )
-                progress.sample_count += batch.agent_history.shape[0]
                 final = rounds[-1]
                 kept = prune_modes(
                     final.trajectories, final.confidence_logits

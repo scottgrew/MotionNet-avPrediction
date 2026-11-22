@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -18,6 +19,23 @@ from womd.loss import LossTerms, mean_over_valid_steps, observed_future
 from womd.model import QUERY_COUNT, ModePredictions
 from womd.pruning import prune_modes
 from womd.views import TargetInputs
+
+
+class OptimiserStep(NamedTuple):
+    """One optimiser step's health: whether the gradient was clipped, whether
+    the step was skipped over a non-finite gradient, and the global gradient
+    norm before clipping (inf or nan on a skipped step)."""
+
+    clipped: bool
+    skipped: bool
+    gradient_norm: float
+
+
+# What held-out passes record: no optimiser step was taken.
+NO_OPTIMISER_STEP = OptimiserStep(
+    clipped=False, skipped=False, gradient_norm=math.nan
+)
+
 
 # A log line is printed once per this many batches, and the pruned
 # minADE and minFDE run on that batch only, because pruning is slow.
@@ -67,32 +85,42 @@ class EpochProgress:
         self.skipped_count = 0
         self.clipped_count = 0
         self.data_wait_seconds = 0.0
+        # Set by monitor_batch or add_pruned_errors. A task without a mode
+        # monitor (diffusion) never sets it, and its logs omit those fields.
+        self.mode_monitored = False
+        # Pre-clip global gradient norms of this epoch's finite steps.
+        self.gradient_norms: list[float] = []
         self.winner_counts = torch.zeros(
             QUERY_COUNT, dtype=torch.long, device=device
         )
 
-    def record(self, losses: LossTerms, clipped: bool, skipped: bool) -> bool:
-        """Folds one step's losses and optimiser health into the totals and
-        returns whether its total loss was finite.
+    def record(
+        self, losses: LossTerms, step: OptimiserStep, sample_count: int
+    ) -> bool:
+        """Folds one step's losses, optimiser health and sample count into the
+        totals and returns whether its total loss was finite.
         """
         values = [
             float(getattr(losses, name).detach()) for name in self.loss_names
         ]
         self.batch_count += 1
+        self.sample_count += sample_count
+        if math.isfinite(step.gradient_norm):
+            self.gradient_norms.append(step.gradient_norm)
         loss_is_finite = bool(np.isfinite(values).all())
         if loss_is_finite:
             self.loss_sums += values
             self.finite_batch_count += 1
         self.non_finite_count += int(not loss_is_finite)
-        self.clipped_count += int(clipped)
-        self.skipped_count += int(skipped)
+        self.clipped_count += int(step.clipped)
+        self.skipped_count += int(step.skipped)
         return bool(loss_is_finite)
 
     def monitor_batch(self, predicted: ModePredictions, targets: TargetInputs):
-        """Counts the batch's samples and closest modes, and on every
-        LOG_EVERY_BATCHES-th batch adds it to the pruned minADE and minFDE.
+        """Counts the batch's closest modes, and on every LOG_EVERY_BATCHES-th
+        batch adds it to the pruned minADE and minFDE.
         """
-        self.sample_count += targets.future_positions.shape[0]
+        self.mode_monitored = True
         detached = (tensor.detach().float() for tensor in predicted)
         predicted = ModePredictions(*detached)
         with torch.no_grad():
@@ -113,6 +141,7 @@ class EpochProgress:
 
     def add_pruned_errors(self, kept: Tensor, targets: TargetInputs) -> None:
         """Adds minADE and minFDE over modes already pruned to the 6 kept."""
+        self.mode_monitored = True
         logged = targets.future_positions.unsqueeze(1)
         distances = (kept - logged).norm(dim=-1)
         average_distances = mode_distances(kept, targets)
@@ -138,10 +167,29 @@ class EpochProgress:
         return dict(zip(names, means.tolist(), strict=True))
 
     def health_scalars(self) -> Scalars:
+        norms = np.asarray(self.gradient_norms)
+        p50, p99 = (
+            np.percentile(norms, (50, 99)) if norms.size else (math.nan,) * 2
+        )
         return {
             "health/non_finite_losses": self.non_finite_count,
             "health/skipped_steps": self.skipped_count,
             "health/clipped_steps": self.clipped_count,
+            "health/gradient_norm_p50": float(p50),
+            "health/gradient_norm_p99": float(p99),
+            "health/gradient_norm_max": (
+                float(norms.max()) if norms.size else math.nan
+            ),
+        }
+
+    def mode_monitor_scalars(self, prefix: str) -> Scalars:
+        """minADE and minFDE of the mode monitor, or nothing when the task has
+        none (no batch went through monitor_batch)."""
+        if not self.mode_monitored:
+            return {}
+        return {
+            f"{prefix}ade_80step": mean_or_nan(self.ade_sum, self.ade_count),
+            f"{prefix}fde_80step": mean_or_nan(self.fde_sum, self.fde_count),
         }
 
     def log_scalars(self, learning_rate: float) -> Scalars:
@@ -153,9 +201,12 @@ class EpochProgress:
         elapsed = time.perf_counter() - self.start
         return {
             **self.loss_means("loss/"),
-            "monitor/ade_80step": mean_or_nan(self.ade_sum, self.ade_count),
-            "monitor/fde_80step": mean_or_nan(self.fde_sum, self.fde_count),
-            "monitor/never_win_anchors": never_win_count,
+            **self.mode_monitor_scalars("monitor/"),
+            **(
+                {"monitor/never_win_anchors": never_win_count}
+                if self.mode_monitored
+                else {}
+            ),
             **self.health_scalars(),
             "optimisation/learning_rate": learning_rate,
             "throughput/samples_per_second": self.sample_count / elapsed,
@@ -165,8 +216,7 @@ class EpochProgress:
     def epoch_scalars(self) -> Scalars:
         return {
             **self.loss_means("epoch/loss_"),
-            "epoch/ade_80step": mean_or_nan(self.ade_sum, self.ade_count),
-            "epoch/fde_80step": mean_or_nan(self.fde_sum, self.fde_count),
+            **self.mode_monitor_scalars("epoch/"),
             **self.health_scalars(),
             "epoch/seconds": time.perf_counter() - self.start,
         }

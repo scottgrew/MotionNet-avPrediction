@@ -35,7 +35,12 @@ from womd.checkpoint import (
     save_checkpoint,
 )
 from womd.diffusion_task import DiffusionSettings, DiffusionTask
-from womd.metrics import LOG_EVERY_BATCHES, EpochProgress, Scalars
+from womd.metrics import (
+    LOG_EVERY_BATCHES,
+    EpochProgress,
+    OptimiserStep,
+    Scalars,
+)
 from womd.motionnet_task import MotionNetTask
 from womd.pipeline import BatchSettings
 from womd.training_task import HoldoutScores
@@ -562,10 +567,10 @@ class TrainingRun:
         if updates_resume:
             self.saved_epochs = completed_epochs
 
-    def optimise(self, total: Tensor, rate: float) -> tuple[bool, bool]:
+    def optimise(self, total: Tensor, rate: float) -> OptimiserStep:
         """Sets this step's rate, then backward pass, gradient clip and
-        optimiser step. Returns whether the gradient was clipped and whether
-        the scaler skipped the step over non-finite gradients.
+        optimiser step. Returns whether the gradient was clipped, whether the
+        step was skipped over non-finite gradients, and the pre-clip norm.
         """
         clip = self.arguments.gradient_clip_norm
         for group in self.optimizer.param_groups:
@@ -578,9 +583,12 @@ class TrainingRun:
         # A disabled scaler steps on any gradient, so a non-finite one is
         # skipped here instead.
         step_is_finite = bool(torch.isfinite(gradient_norm))
+        norm = float(gradient_norm)
         if not self.scaler.is_enabled() and not step_is_finite:
             self.optimizer.zero_grad()
-            return False, True
+            return OptimiserStep(
+                clipped=False, skipped=True, gradient_norm=norm
+            )
         self.scaler.step(self.optimizer)
         # The scaler lowers its scale only when it skipped a step over
         # non-finite gradients, which is how skips are detected.
@@ -588,8 +596,8 @@ class TrainingRun:
         self.scaler.update()
         skipped = self.scaler.get_scale() < scale_before
         # An infinite norm is larger than every clip; that step was skipped.
-        clipped = step_is_finite and float(gradient_norm) > clip
-        return clipped, skipped
+        clipped = step_is_finite and norm > clip
+        return OptimiserStep(clipped, skipped, norm)
 
     def train_epoch(self, batches: Batches, epoch_index: int) -> Scalars:
         """One pass over the data: forward and loss, the optimiser step and
@@ -610,8 +618,10 @@ class TrainingRun:
                 result = self.task.batch_result(self.trainer, batch)
             global_step = steps_before + progress.finite_batch_count
             rate = self.schedule.at(global_step)
-            clipped, skipped = self.optimise(result.losses.total, rate)
-            loss_is_finite = progress.record(result.losses, clipped, skipped)
+            step = self.optimise(result.losses.total, rate)
+            loss_is_finite = progress.record(
+                result.losses, step, batch.future_positions.shape[0]
+            )
             self.task.monitor(progress, result, batch)
 
             if progress.batch_count % LOG_EVERY_BATCHES == 0:
