@@ -110,7 +110,7 @@ def sample_sigma(
     shape (n,), float64."""
     # Log-normal noise levels concentrate training where denoising is hardest.
     log_sigma = p_mean + p_std * torch.randn(
-        count, generator=generator, dtype=torch.float64
+        count, generator=generator, dtype=torch.float64, device=generator.device
     )
     # exp maps log sigma to strictly positive sigma, shape (n,) float64.
     return log_sigma.exp()
@@ -184,7 +184,11 @@ def initial_noise(
     """sigma_max times standard normal, shape (n, 2), float64."""
     # The path starts from a wide Gaussian cloud at the largest noise level.
     return sigma_max * torch.randn(
-        count, 2, generator=generator, dtype=torch.float64
+        count,
+        2,
+        generator=generator,
+        dtype=torch.float64,
+        device=generator.device,
     )
 
 
