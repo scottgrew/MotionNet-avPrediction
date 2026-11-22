@@ -287,8 +287,8 @@ def test_non_finite_step_changes_no_weight(tmp_path):
     total = loss.loss_terms(run.task.network(batch)[-1], batch).total * float(
         "nan"
     )
-    clipped, skipped = run.optimise(total, rate=1e-3)
-    assert skipped and not clipped
+    step = run.optimise(total, rate=1e-3)
+    assert step.skipped and not step.clipped
     after = list(run.task.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
@@ -344,9 +344,9 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
         torch.nn.utils, "clip_grad_norm_", infinite_norm
     )
     with patched_norm:
-        clipped, skipped = run.optimise(total, rate=1e-3)
+        step = run.optimise(total, rate=1e-3)
 
-    assert skipped and not clipped
+    assert step.skipped and not step.clipped
     after = list(run.task.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
