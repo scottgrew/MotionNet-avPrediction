@@ -40,7 +40,9 @@ def _kmeans_plus_plus_centres(
 ) -> Tensor:
     """Pick k initial centres via k-means++ on the diffusion sample cloud."""
     sample_count = samples.shape[0]
-    first_index = torch.randint(sample_count, (1,), generator=generator).item()
+    first_index = torch.randint(
+        sample_count, (1,), generator=generator, device=generator.device
+    ).item()
     chosen = [first_index]
     # Squared distance from each sample to its nearest chosen seed, (n,);
     # kept up to date with one new column per seed, not recomputed.
