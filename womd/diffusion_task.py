@@ -22,7 +22,7 @@ from womd.diffusion_loss import (
     trajectory_basis,
     trajectory_loss,
 )
-from womd.kmeans import kmeans_predictions
+from womd.endpoint_nms import nms_predictions
 from womd.loss import mean_over_valid_steps
 from womd.metrics import EpochProgress, Scalars, mean_or_nan
 from womd.model import Memory, MotionPredictor
@@ -36,8 +36,11 @@ from womd.views import TargetInputs
 HOLDOUT_SIGMAS = tuple(
     math.exp(-1.2 + 1.2 * z) for z in (-1.645, -0.674, 0.0, 0.674, 1.645)
 )
-SAMPLES_PER_TARGET = 64  # diffusion samples clustered into 6 modes
+SAMPLES_PER_TARGET = 64  # diffusion samples reduced to 6 modes
 MODE_COUNT = 6
+# Endpoint NMS radius; chosen on shard 0 (soft mAP 0.422/0.434 vs k-means
+# 0.381/0.326).
+MODE_RADIUS_M = 3.5
 
 
 class DiffusionLoss(NamedTuple):
@@ -139,7 +142,7 @@ def sample_modes(
     shares = []
     for row in range(target_count):
         flat = positions[row].reshape(SAMPLES_PER_TARGET, -1)
-        modes = kmeans_predictions(flat, generator, k=MODE_COUNT)
+        modes = nms_predictions(flat, k=MODE_COUNT, radius_m=MODE_RADIUS_M)
         centres.append(modes.centres.reshape(MODE_COUNT, step_count, 2))
         shares.append(modes.confidences)
     return torch.stack(centres), torch.stack(shares)
