@@ -12,7 +12,7 @@ from torch import Tensor, nn
 
 from womd import edm, pipeline
 from womd import pca as pca_module
-from womd.checkpoint import check_model_state, load_predictor
+from womd.checkpoint import check_model_state, load_checkpoint, load_predictor
 from womd.denoiser import TrajectoryDenoiser, denoise, encode_frozen
 from womd.diffusion_loss import (
     TrajectoryBasis,
@@ -25,7 +25,7 @@ from womd.diffusion_loss import (
 from womd.kmeans import kmeans_predictions
 from womd.loss import mean_over_valid_steps
 from womd.metrics import EpochProgress, Scalars, mean_or_nan
-from womd.model import Memory
+from womd.model import Memory, MotionPredictor
 from womd.pipeline import BatchSettings
 from womd.training_task import BatchResult, HoldoutScores, weight_decay_groups
 from womd.views import TargetInputs
@@ -73,8 +73,114 @@ class SampledScores(NamedTuple):
     targets: int
 
 
+class DiffusionModel(NamedTuple):
+    """A trained denoiser with the predictor and basis it samples with."""
+
+    network: TrajectoryDenoiser
+    predictor: MotionPredictor
+    basis: TrajectoryBasis
+    schedule: Tensor
+    generator: torch.Generator
+
+
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _trajectory_basis_on(
+    basis_path: Path, coefficient_count: int, device: torch.device
+) -> TrajectoryBasis:
+    """The leading coefficient_count PCA rows of basis_path, on device."""
+    basis = trajectory_basis(
+        pca_module.load_basis(basis_path), coefficient_count
+    )
+    return TrajectoryBasis(
+        basis.mean.to(device),
+        basis.components.to(device),
+        basis.variances.to(device),
+    )
+
+
+def sample_modes(
+    network: TrajectoryDenoiser,
+    basis: TrajectoryBasis,
+    memory: Memory,
+    schedule: Tensor,
+    generator: torch.Generator,
+) -> tuple[Tensor, Tensor]:
+    """Each target's MODE_COUNT modes from SAMPLES_PER_TARGET sampled futures:
+    centres (targets, MODE_COUNT, 80, 2) in each target's own frame, and
+    shares (targets, MODE_COUNT), largest first.
+    """
+    target_count = memory.tokens.shape[0]
+    device = memory.tokens.device
+    coefficient_count = basis.components.shape[0]
+    initial = schedule[0] * torch.randn(
+        target_count,
+        SAMPLES_PER_TARGET,
+        coefficient_count,
+        generator=generator,
+        device=device,
+        dtype=basis.mean.dtype,
+    )
+
+    def integrate(state: Tensor, sigma: Tensor) -> Tensor:
+        levels = (
+            sigma.to(dtype=state.dtype)
+            .unsqueeze(1)
+            .expand(-1, SAMPLES_PER_TARGET)
+        )
+        return denoise(network, state, levels, memory)
+
+    integrated = edm.heun_sample(integrate, initial, schedule)
+    positions = decode_positions(basis, integrated)
+    step_count = positions.shape[-2]
+    centres = []
+    shares = []
+    for row in range(target_count):
+        flat = positions[row].reshape(SAMPLES_PER_TARGET, -1)
+        modes = kmeans_predictions(flat, generator, k=MODE_COUNT)
+        centres.append(modes.centres.reshape(MODE_COUNT, step_count, 2))
+        shares.append(modes.confidences)
+    return torch.stack(centres), torch.stack(shares)
+
+
+def _check_sha256(path: Path, recorded: str | None) -> None:
+    if _file_sha256(path) != recorded:
+        raise ValueError(
+            f"{path} does not match the sha256 its checkpoint recorded;"
+            " use the files it was trained on"
+        )
+
+
+def load_diffusion(
+    checkpoint: Path,
+    predictor_checkpoint: Path,
+    basis_path: Path,
+    sampling_steps: int,
+    seed: int,
+) -> DiffusionModel:
+    """A trained denoiser for sampling, on CPU, with its basis and predictor
+    checked against the hashes its checkpoint recorded.
+    """
+    stored = load_checkpoint(checkpoint)
+    task = stored.get("task") or {}
+    _check_sha256(basis_path, task.get("basis_sha256"))
+    _check_sha256(predictor_checkpoint, task.get("predictor_sha256"))
+    coefficient_count = task["coefficient_count"]
+    network = TrajectoryDenoiser(coefficient_count)
+    check_model_state(network, stored["model_state"], checkpoint)
+    network.load_state_dict(stored["model_state"])
+    network.eval()
+    return DiffusionModel(
+        network=network,
+        predictor=load_predictor(predictor_checkpoint),
+        basis=_trajectory_basis_on(
+            basis_path, coefficient_count, torch.device("cpu")
+        ),
+        schedule=edm.karras_sigmas(sampling_steps),
+        generator=torch.Generator().manual_seed(seed),
+    )
 
 
 def _holdout_fixed_sigma_loss(
@@ -130,39 +236,15 @@ def _sample_target_modes(
     fde_sum = 0.0
     ade_count = 0
     fde_count = 0
-    sample_generator = torch.Generator(device).manual_seed(task.settings.seed)
-    x0_dtype = task.basis.mean.dtype
-    initial = sample_schedule[0] * torch.randn(
-        take,
-        SAMPLES_PER_TARGET,
-        task._coefficient_count,
-        generator=sample_generator,
-        device=device,
-        dtype=x0_dtype,
-    )
+    generator = torch.Generator(device).manual_seed(task.settings.seed)
     target_memory = Memory(memory.tokens[:take], memory.present[:take])
-
-    def integrate(
-        state: Tensor, sigma: Tensor, mem: Memory = target_memory
-    ) -> Tensor:
-        levels = (
-            sigma.to(dtype=state.dtype)
-            .unsqueeze(1)
-            .expand(-1, SAMPLES_PER_TARGET)
-        )
-        return denoise(task.network, state, levels, mem)
-
-    integrated = edm.heun_sample(integrate, initial, sample_schedule)
-    positions = decode_positions(task.basis, integrated)
-    step_count = positions.shape[-2]
-    cluster_generator = torch.Generator(device).manual_seed(task.settings.seed)
+    centres, _ = sample_modes(
+        task.network, task.basis, target_memory, sample_schedule, generator
+    )
     for row in range(take):
-        flat = positions[row].reshape(SAMPLES_PER_TARGET, -1)
-        modes = kmeans_predictions(flat, cluster_generator, k=MODE_COUNT)
-        centres = modes.centres.reshape(MODE_COUNT, step_count, 2)
         truth = batch.future_positions[row]
         valid = batch.future_mask[row]
-        ade, fde = _min_ade_fde(centres, truth, valid)
+        ade, fde = _min_ade_fde(centres[row], truth, valid)
         if valid.any():
             ade_sum += float(ade)
             ade_count += 1
@@ -210,14 +292,7 @@ class DiffusionTask:
         self.predictor.eval()
         for parameter in self.predictor.parameters():
             parameter.requires_grad_(False)
-        self.basis = trajectory_basis(
-            pca_module.load_basis(basis_path), coefficient_count
-        )
-        self.basis = TrajectoryBasis(
-            self.basis.mean.to(device),
-            self.basis.components.to(device),
-            self.basis.variances.to(device),
-        )
+        self.basis = _trajectory_basis_on(basis_path, coefficient_count, device)
         self.generator = torch.Generator(device).manual_seed(settings.seed)
         self._basis_sha256 = _file_sha256(basis_path)
         self._predictor_sha256 = _file_sha256(predictor_checkpoint)
