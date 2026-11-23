@@ -1,5 +1,6 @@
 """Tests for DiffusionTask and train.py's diffusion command line."""
 
+import hashlib
 import unittest.mock
 from pathlib import Path
 
@@ -8,11 +9,22 @@ import pytest
 import torch
 from test_train import ANCHOR_FILE, REPOSITORY, staged_copy
 
+import submit
 import train
-from womd import layout, pca, pipeline
+from womd import edm, layout, pca, pipeline
 from womd.checkpoint import load_anchor_file, save_checkpoint
-from womd.diffusion_task import HOLDOUT_SIGMAS, DiffusionSettings, DiffusionTask
-from womd.model import MotionPredictor
+from womd.denoiser import TrajectoryDenoiser
+from womd.diffusion_loss import trajectory_basis
+from womd.diffusion_task import (
+    HOLDOUT_SIGMAS,
+    MODE_COUNT,
+    DiffusionModel,
+    DiffusionSettings,
+    DiffusionTask,
+    load_diffusion,
+    sample_modes,
+)
+from womd.model import HIDDEN_DIM, Memory, MotionPredictor
 from womd.pipeline import BatchSettings
 
 STAGED_DIRECTORY = REPOSITORY / "data" / "staged"
@@ -265,3 +277,75 @@ def test_motionnet_without_anchors_is_refused(tmp_path) -> None:
     ]
     with unittest.mock.patch("sys.argv", argv), pytest.raises(SystemExit):
         train.parse_arguments()
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_sample_modes_shapes_sorted_and_seeded(diffusion_files) -> None:
+    """Shapes; shares sum to 1, largest first; same seed, same output."""
+    network = TrajectoryDenoiser(8).eval()
+    basis = trajectory_basis(pca.load_basis(diffusion_files["basis"]), 8)
+    schedule = edm.karras_sigmas(3)
+    memory = Memory(
+        torch.randn(
+            2, 8, HIDDEN_DIM, generator=torch.Generator().manual_seed(1)
+        ),
+        torch.ones(2, 8, dtype=torch.bool),
+    )
+
+    def run(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        generator = torch.Generator().manual_seed(seed)
+        return sample_modes(network, basis, memory, schedule, generator)
+
+    centres, confidences = run(0)
+    assert centres.shape == (2, MODE_COUNT, layout.FUTURE_STEPS, 2)
+    assert confidences.shape == (2, MODE_COUNT)
+    assert torch.allclose(confidences.sum(dim=1), torch.ones(2))
+    assert bool((confidences[:, :-1] >= confidences[:, 1:]).all())
+    again_centres, again_confidences = run(0)
+    assert torch.equal(centres, again_centres)
+    assert torch.equal(confidences, again_confidences)
+
+
+def test_diffusion_modes_finite_logits_with_an_empty_cluster(
+    monkeypatch,
+) -> None:
+    """A zero share is clamped, so its log-share is finite."""
+    centres = torch.zeros(1, MODE_COUNT, layout.FUTURE_STEPS, 2)
+    shares = torch.tensor([[0.0, 0.5, 0.5, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(
+        submit, "encode_frozen", lambda _predictor, _batch: None
+    )
+    monkeypatch.setattr(
+        submit, "sample_modes", lambda *_args: (centres, shares)
+    )
+    model = DiffusionModel(None, None, None, None, None)
+    _, logits = submit.diffusion_modes(model, None)
+    assert torch.isfinite(logits).all()
+
+
+def test_load_diffusion_refuses_a_changed_basis(diffusion_files, tmp_path):
+    """A basis whose sha256 differs from the checkpoint's is refused by name."""
+    checkpoint_path = tmp_path / "diffusion.pt"
+    save_checkpoint(
+        checkpoint_path,
+        {
+            "model_state": TrajectoryDenoiser(8).state_dict(),
+            "code_version": layout.STAGING_CODE_VERSION,
+            "task": {
+                "coefficient_count": 8,
+                "basis_sha256": "0" * 64,
+                "predictor_sha256": _sha256(diffusion_files["predictor"]),
+            },
+        },
+    )
+    with pytest.raises(ValueError, match=r"basis\.npz"):
+        load_diffusion(
+            checkpoint_path,
+            diffusion_files["predictor"],
+            diffusion_files["basis"],
+            3,
+            0,
+        )
