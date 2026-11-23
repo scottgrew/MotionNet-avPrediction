@@ -23,47 +23,35 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
-from torch import Tensor, distributed, nn
+from torch import Tensor, distributed
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
-from womd import layout, loss, pipeline
+from womd import layout, pipeline
 from womd.checkpoint import (
-    ANCHORS_KEY,
     GradScaler,
-    check_model_state,
-    load_anchor_file,
     load_checkpoint,
     previous_path,
     save_checkpoint,
 )
+from womd.diffusion_task import DiffusionSettings, DiffusionTask
 from womd.metrics import (
     LOG_EVERY_BATCHES,
     EpochProgress,
+    OptimiserStep,
     Scalars,
-    TypeHorizonErrors,
-    mean_or_nan,
 )
-from womd.model import MotionPredictor
+from womd.motionnet_task import MotionNetTask
 from womd.pipeline import BatchSettings
-from womd.pruning import prune_modes
+from womd.training_task import HoldoutScores
 from womd.views import TargetInputs
 
-# The peak learning rate unless --learning-rate sets another, and
-# AdamW's own default weight decay.
+# The peak learning rate unless --learning-rate sets another.
 LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 0.01
 SECONDS_PER_HOUR = 3600
 STACK_DUMP_SECONDS = 1800
 
 Batches = Iterable[TargetInputs]
-
-
-class HoldoutScores(NamedTuple):
-    """The held-out pass's pooled table and its per-type, per-horizon one."""
-
-    overall: Scalars
-    by_type: Scalars
 
 
 class EpochPlan(NamedTuple):
@@ -157,19 +145,6 @@ class PlateauRule(NamedTuple):
         )
 
 
-def parameter_groups(predictor: nn.Module) -> list[dict[str, Any]]:
-    """Splits parameters so weight decay applies to matrices only, not to
-    biases or norms.
-    """
-    parameters = list(predictor.parameters())
-    decayed = [parameter for parameter in parameters if parameter.ndim >= 2]
-    undecayed = [parameter for parameter in parameters if parameter.ndim < 2]
-    return [
-        {"params": decayed, "weight_decay": WEIGHT_DECAY},
-        {"params": undecayed, "weight_decay": 0.0},
-    ]
-
-
 def parse_arguments() -> argparse.Namespace:
     """The command line. Everything that shapes a run is required, so a launch
     script states its recipe in full.
@@ -180,7 +155,16 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, required=True)
     parser.add_argument("--batch-size", type=int, required=True)
     parser.add_argument("--workers", type=int, required=True)
-    parser.add_argument("--anchors", type=Path, required=True)
+    parser.add_argument("--anchors", type=Path, default=None)
+    parser.add_argument(
+        "--task", choices=("motionnet", "diffusion"), default="motionnet"
+    )
+    parser.add_argument("--predictor-checkpoint", type=Path, default=None)
+    parser.add_argument("--basis", type=Path, default=None)
+    parser.add_argument("--coefficients", type=int, default=None)
+    parser.add_argument("--noise-draws", type=int, default=4)
+    parser.add_argument("--sampling-steps", type=int, default=18)
+    parser.add_argument("--sampled-holdout-targets", type=int, default=256)
     parser.add_argument("--checkpoint-every-seconds", type=int, required=True)
     parser.add_argument("--stop-after-seconds", type=float, required=True)
     parser.add_argument("--warmup-steps", type=int, required=True)
@@ -200,7 +184,38 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--plateau-patience", type=int, default=None)
     parser.add_argument("--plateau-min-improvement", type=float, default=None)
     parser.add_argument("--min-flat-epochs", type=int, default=None)
-    return parser.parse_args()
+    arguments = parser.parse_args()
+    validate_task_arguments(parser, arguments)
+    return arguments
+
+
+def validate_task_arguments(
+    parser: argparse.ArgumentParser, arguments: argparse.Namespace
+) -> None:
+    """Refuses inconsistent motionnet and diffusion task flags."""
+    if arguments.task == "motionnet":
+        if arguments.anchors is None:
+            parser.error("--anchors is required with --task motionnet")
+        if arguments.predictor_checkpoint is not None:
+            parser.error(
+                "--predictor-checkpoint is only used with --task diffusion"
+            )
+        if arguments.basis is not None:
+            parser.error("--basis is only used with --task diffusion")
+        if arguments.coefficients is not None:
+            parser.error("--coefficients is only used with --task diffusion")
+        return
+    missing = []
+    if arguments.predictor_checkpoint is None:
+        missing.append("--predictor-checkpoint")
+    if arguments.basis is None:
+        missing.append("--basis")
+    if arguments.coefficients is None:
+        missing.append("--coefficients")
+    if missing:
+        parser.error(f"--task diffusion requires {', '.join(missing)}")
+    if arguments.anchors is not None:
+        parser.error("--anchors is not used with --task diffusion")
 
 
 PLATEAU_OPTIONS = (
@@ -276,18 +291,32 @@ class TrainingRun:
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             distributed.init_process_group(backend)
         torch.manual_seed(arguments.seed)
-        anchors = load_anchor_file(arguments.anchors)
-        self.predictor = MotionPredictor(anchors).to(self.device)
+        if arguments.task == "motionnet":
+            self.task = MotionNetTask(arguments.anchors, self.device)
+        else:
+            diffusion_settings = DiffusionSettings(
+                noise_draws=arguments.noise_draws,
+                sampling_steps=arguments.sampling_steps,
+                sampled_targets=arguments.sampled_holdout_targets,
+                seed=arguments.seed,
+            )
+            self.task = DiffusionTask(
+                arguments.predictor_checkpoint,
+                arguments.basis,
+                arguments.coefficients,
+                diffusion_settings,
+                self.device,
+            )
         # DDP averages every gradient across the processes; with one
         # process the model is trained directly.
-        self.trainer = self.predictor
+        self.trainer = self.task.network
         if self.process_count > 1:
             on_gpu = self.device.type == "cuda"
             device_ids = [local_rank] if on_gpu else None
             self.trainer = DistributedDataParallel(
-                self.predictor, device_ids=device_ids
+                self.task.network, device_ids=device_ids
             )
-        groups = parameter_groups(self.predictor)
+        groups = self.task.parameter_groups()
         self.optimizer = torch.optim.AdamW(groups, lr=arguments.learning_rate)
         scaling = arguments.mixed_precision and self.device.type == "cuda"
         self.scaler = GradScaler(enabled=scaling)
@@ -338,35 +367,7 @@ class TrainingRun:
             seed=0,
             designated_only=True,
         )
-        progress = EpochProgress(self.device)
-        by_type = TypeHorizonErrors()
-        self.predictor.eval()
-        with torch.no_grad():
-            for host_batch in pipeline.batches(self.holdout_paths, settings):
-                batch = host_batch.each(lambda array: array.to(self.device))
-                rounds = self.predictor(batch)
-                progress.record(
-                    loss.round_loss_terms(rounds, batch), False, False
-                )
-                progress.sample_count += batch.agent_history.shape[0]
-                final = rounds[-1]
-                kept = prune_modes(
-                    final.trajectories, final.confidence_logits
-                ).trajectories
-                progress.add_pruned_errors(kept, batch)
-                by_type.add(kept, batch)
-        self.predictor.train()
-        overall = {
-            **progress.loss_means("holdout/loss_"),
-            "holdout/ade_80step": mean_or_nan(
-                progress.ade_sum, progress.ade_count
-            ),
-            "holdout/fde_80step": mean_or_nan(
-                progress.fde_sum, progress.fde_count
-            ),
-            "holdout/targets": progress.sample_count,
-        }
-        return HoldoutScores(overall, by_type.scalars("holdout_"))
+        return self.task.holdout(self.holdout_paths, settings, self.device)
 
     def main_decides(self, decision: bool) -> bool:
         """The main process's decision, sent to every process, so all of them
@@ -427,15 +428,8 @@ class TrainingRun:
                 " designated targets; start a fresh run instead"
             )
         model_state = checkpoint["model_state"]
-        check_model_state(self.predictor, model_state, path)
-        stored_anchors = model_state[ANCHORS_KEY].to(self.device)
-        given_anchors = self.predictor.state_dict()[ANCHORS_KEY]
-        if not torch.equal(stored_anchors, given_anchors):
-            raise ValueError(
-                f"{path} was trained with other anchors than"
-                f" {self.arguments.anchors}; resume with the anchors it holds"
-            )
-        self.predictor.load_state_dict(model_state)
+        self.task.check_resume(checkpoint, path)
+        self.task.network.load_state_dict(model_state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state"])
         self.scaler.load_state_dict(checkpoint["gradient_scaler_state"])
         completed = checkpoint["completed_epochs"]
@@ -556,7 +550,7 @@ class TrainingRun:
         if not self.is_main:
             return
         destination = path or self.arguments.checkpoint_path
-        model_state = self.predictor.state_dict()
+        model_state = self.task.network.state_dict()
         state = {
             "model_state": model_state,
             "optimizer_state": self.optimizer.state_dict(),
@@ -567,15 +561,16 @@ class TrainingRun:
         }
         if self.plateau is not None:
             state["plateau"] = self.plateau._asdict()
+        state["task"] = self.task.checkpoint_extras()
         save_checkpoint(destination, state)
         updates_resume = destination == self.arguments.checkpoint_path
         if updates_resume:
             self.saved_epochs = completed_epochs
 
-    def optimise(self, total: Tensor, rate: float) -> tuple[bool, bool]:
+    def optimise(self, total: Tensor, rate: float) -> OptimiserStep:
         """Sets this step's rate, then backward pass, gradient clip and
-        optimiser step. Returns whether the gradient was clipped and whether
-        the scaler skipped the step over non-finite gradients.
+        optimiser step. Returns whether the gradient was clipped, whether the
+        step was skipped over non-finite gradients, and the pre-clip norm.
         """
         clip = self.arguments.gradient_clip_norm
         for group in self.optimizer.param_groups:
@@ -583,14 +578,17 @@ class TrainingRun:
         self.optimizer.zero_grad()
         self.scaler.scale(total).backward()
         self.scaler.unscale_(self.optimizer)
-        parameters = self.predictor.parameters()
+        parameters = self.task.network.parameters()
         gradient_norm = torch.nn.utils.clip_grad_norm_(parameters, clip)
         # A disabled scaler steps on any gradient, so a non-finite one is
         # skipped here instead.
         step_is_finite = bool(torch.isfinite(gradient_norm))
+        norm = float(gradient_norm)
         if not self.scaler.is_enabled() and not step_is_finite:
             self.optimizer.zero_grad()
-            return False, True
+            return OptimiserStep(
+                clipped=False, skipped=True, gradient_norm=norm
+            )
         self.scaler.step(self.optimizer)
         # The scaler lowers its scale only when it skipped a step over
         # non-finite gradients, which is how skips are detected.
@@ -598,15 +596,15 @@ class TrainingRun:
         self.scaler.update()
         skipped = self.scaler.get_scale() < scale_before
         # An infinite norm is larger than every clip; that step was skipped.
-        clipped = step_is_finite and float(gradient_norm) > clip
-        return clipped, skipped
+        clipped = step_is_finite and norm > clip
+        return OptimiserStep(clipped, skipped, norm)
 
     def train_epoch(self, batches: Batches, epoch_index: int) -> Scalars:
         """One pass over the data: forward and loss, the optimiser step and
         the monitor for each batch, then a log line every LOG_EVERY_BATCHES
         and a checkpoint every --checkpoint-every-seconds.
         """
-        progress = EpochProgress(self.device)
+        progress = EpochProgress(self.device, self.task.loss_names)
         steps_before = epoch_index * self.plan.steps_per_epoch
         mixed_precision = self.scaler.is_enabled()
         last_checkpoint = time.perf_counter()
@@ -617,14 +615,14 @@ class TrainingRun:
                 lambda array: array.to(self.device, non_blocking=True)
             )
             with torch.amp.autocast(self.device.type, enabled=mixed_precision):
-                rounds = self.trainer(batch)
-                losses = loss.round_loss_terms(rounds, batch)
-            predicted = rounds[-1]
+                result = self.task.batch_result(self.trainer, batch)
             global_step = steps_before + progress.finite_batch_count
             rate = self.schedule.at(global_step)
-            clipped, skipped = self.optimise(losses.total, rate)
-            loss_is_finite = progress.record(losses, clipped, skipped)
-            progress.monitor_batch(predicted, batch)
+            step = self.optimise(result.losses.total, rate)
+            loss_is_finite = progress.record(
+                result.losses, step, batch.future_positions.shape[0]
+            )
+            self.task.monitor(progress, result, batch)
 
             if progress.batch_count % LOG_EVERY_BATCHES == 0:
                 heading = f"  batch {progress.batch_count}"
@@ -722,7 +720,7 @@ class TrainingRun:
             holdout_ade = math.nan
             if self.holdout_paths and self.is_main:
                 holdout = self.evaluate_holdout()
-                holdout_ade = holdout.overall["holdout/ade_80step"]
+                holdout_ade = holdout.overall[self.task.holdout_metric]
                 heading = f"held-out after epoch {epoch_index + 1}"
                 self.report(heading, holdout.overall, epoch_index + 1)
                 heading = f"held-out by type after epoch {epoch_index + 1}"

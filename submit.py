@@ -20,6 +20,13 @@ from torch import Tensor
 
 from womd import baseline, formats, frames, pruning, views
 from womd.checkpoint import load_predictor
+from womd.denoiser import encode_frozen
+from womd.diffusion_task import (
+    SAMPLES_PER_TARGET,
+    DiffusionModel,
+    load_diffusion,
+    sample_modes,
+)
 from womd.formats import StagedFile, Submission
 from womd.model import MotionPredictor
 from womd.views import TargetInputs
@@ -40,6 +47,17 @@ def model_modes(predictor: MotionPredictor, batch: TargetInputs) -> Modes:
 def constant_velocity_modes(batch: TargetInputs) -> Modes:
     """The control: each target carried on at its current velocity."""
     return baseline.constant_velocity(batch.agent_history[:, 0])
+
+
+def diffusion_modes(model: DiffusionModel, batch: TargetInputs) -> Modes:
+    """The diffusion model's 6 mode centres per target, with log shares."""
+    memory = encode_frozen(model.predictor, batch)
+    centres, shares = sample_modes(
+        model.network, model.basis, memory, model.schedule, model.generator
+    )
+    # An empty mode counts as half a sample, so its log share stays finite.
+    floor = 0.5 / SAMPLES_PER_TARGET
+    return centres, torch.log(shares.clamp_min(floor))
 
 
 def predict_scene(predict: Predict, scenario: StagedFile, tracks: ndarray):
@@ -101,6 +119,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--constant-velocity", action="store_true")
     parser.add_argument(
+        "--diffusion",
+        type=Path,
+        metavar="CHECKPOINT",
+        help="predict with the trained diffusion decoder",
+    )
+    parser.add_argument("--predictor-checkpoint", type=Path)
+    parser.add_argument("--basis", type=Path)
+    parser.add_argument("--sampling-steps", type=int, default=18)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
         "--within",
         type=float,
         metavar="METRES",
@@ -114,7 +142,32 @@ def main() -> None:
         select = functools.partial(
             views.tracks_within, radius_metres=arguments.within
         )
-    if arguments.constant_velocity:
+    if arguments.diffusion is not None:
+        if arguments.constant_velocity or arguments.within is not None:
+            parser.error(
+                "--diffusion combines with neither --constant-velocity"
+                " nor --within"
+            )
+        if arguments.predictor_checkpoint is None or arguments.basis is None:
+            parser.error(
+                "--diffusion requires --predictor-checkpoint and --basis"
+            )
+        if len(arguments.paths) != 2:
+            raise SystemExit(
+                "usage: submit.py --diffusion CHECKPOINT"
+                " --predictor-checkpoint PREDICTOR --basis BASIS"
+                " STAGED OUTPUT"
+            )
+        staged, output = arguments.paths
+        model = load_diffusion(
+            arguments.diffusion,
+            arguments.predictor_checkpoint,
+            arguments.basis,
+            arguments.sampling_steps,
+            arguments.seed,
+        )
+        predict = functools.partial(diffusion_modes, model)
+    elif arguments.constant_velocity:
         if len(arguments.paths) != 2:
             raise SystemExit(
                 "usage: submit.py --constant-velocity STAGED OUTPUT"
