@@ -35,6 +35,7 @@ from womd.checkpoint import (
     save_checkpoint,
 )
 from womd.diffusion_task import DiffusionSettings, DiffusionTask
+from womd.ema import EMA_DECAY, make_ema, swapped_in
 from womd.metrics import (
     LOG_EVERY_BATCHES,
     EpochProgress,
@@ -184,6 +185,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--plateau-patience", type=int, default=None)
     parser.add_argument("--plateau-min-improvement", type=float, default=None)
     parser.add_argument("--min-flat-epochs", type=int, default=None)
+    # --ema-decay alone averages at EMA_DECAY; absent, no average is kept.
+    parser.add_argument(
+        "--ema-decay", type=float, nargs="?", const=EMA_DECAY, default=None
+    )
     arguments = parser.parse_args()
     validate_task_arguments(parser, arguments)
     return arguments
@@ -204,6 +209,8 @@ def validate_task_arguments(
             parser.error("--basis is only used with --task diffusion")
         if arguments.coefficients is not None:
             parser.error("--coefficients is only used with --task diffusion")
+        if arguments.ema_decay is not None:
+            parser.error("--ema-decay is only used with --task diffusion")
         return
     missing = []
     if arguments.predictor_checkpoint is None:
@@ -326,6 +333,9 @@ class TrainingRun:
                 "--decay-on-plateau reads held-out scores, which only the"
                 " main process computes; train on one process"
             )
+        self.ema = None
+        if arguments.ema_decay is not None:
+            self.ema = make_ema(self.task.network, arguments.ema_decay)
         self.completed_epochs, stored_plan, stored_plateau = self.resume()
         self.saved_epochs = self.completed_epochs
         self.plateau = self.restore_plateau(stored_plateau)
@@ -432,6 +442,14 @@ class TrainingRun:
         self.task.network.load_state_dict(model_state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state"])
         self.scaler.load_state_dict(checkpoint["gradient_scaler_state"])
+        if self.ema is not None and "ema_model_state" in checkpoint:
+            self.ema.module.load_state_dict(checkpoint["ema_model_state"])
+            self.ema.n_averaged.fill_(checkpoint["ema_updates"])
+        elif self.ema is not None:
+            print(
+                "no average in the checkpoint; it starts from the loaded"
+                " weights"
+            )
         completed = checkpoint["completed_epochs"]
         print(f"resuming {path}: {completed} epochs complete")
         stored = EpochPlan.stored(checkpoint.get("epoch_plan"))
@@ -561,6 +579,9 @@ class TrainingRun:
         }
         if self.plateau is not None:
             state["plateau"] = self.plateau._asdict()
+        if self.ema is not None:
+            state["ema_model_state"] = self.ema.module.state_dict()
+            state["ema_updates"] = int(self.ema.n_averaged)
         state["task"] = self.task.checkpoint_extras()
         save_checkpoint(destination, state)
         updates_resume = destination == self.arguments.checkpoint_path
@@ -595,6 +616,9 @@ class TrainingRun:
         scale_before = self.scaler.get_scale()
         self.scaler.update()
         skipped = self.scaler.get_scale() < scale_before
+        # A skipped step changed no weight, so the average holds still too.
+        if self.ema is not None and not skipped:
+            self.ema.update_parameters(self.task.network)
         # An infinite norm is larger than every clip; that step was skipped.
         clipped = step_is_finite and norm > clip
         return OptimiserStep(clipped, skipped, norm)
@@ -725,6 +749,14 @@ class TrainingRun:
                 self.report(heading, holdout.overall, epoch_index + 1)
                 heading = f"held-out by type after epoch {epoch_index + 1}"
                 self.report(heading, holdout.by_type, epoch_index + 1)
+                if self.ema is not None:
+                    with swapped_in(self.task.network, self.ema):
+                        averaged = self.evaluate_holdout()
+                    heading = (
+                        "held-out, averaged weights, after epoch"
+                        f" {epoch_index + 1}"
+                    )
+                    self.report(heading, averaged.overall, epoch_index + 1)
 
             total = scalars["epoch/loss_total"]
             flat_phase_ended = False

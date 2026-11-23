@@ -349,3 +349,71 @@ def test_load_diffusion_refuses_a_changed_basis(diffusion_files, tmp_path):
             3,
             0,
         )
+
+
+def _shifted_floats(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The state with 1.0 added to every float tensor."""
+    return {
+        key: value + 1.0 if value.is_floating_point() else value
+        for key, value in state.items()
+    }
+
+
+def test_average_saved_and_resumed(diffusion_files, tmp_path) -> None:
+    """The average is saved with the checkpoint, and a resumed run gets the
+    saved average and its update count.
+    """
+    _skip_without_staged_data()
+    staged = staged_copy(tmp_path / "staged", 0, 2)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    run = diffusion_training_run(
+        staged, checkpoint_path, diffusion_files, extra="--ema-decay 0.5"
+    )
+    averaged = _shifted_floats(run.task.network.state_dict())
+    run.ema.module.load_state_dict(averaged)
+    run.ema.n_averaged.fill_(7)
+    run.save(1)
+
+    resumed = diffusion_training_run(
+        staged,
+        checkpoint_path,
+        diffusion_files,
+        resume="yes",
+        extra="--ema-decay 0.5",
+    )
+    resumed_average = resumed.ema.module.state_dict()
+    for key, value in averaged.items():
+        torch.testing.assert_close(resumed_average[key], value)
+    assert int(resumed.ema.n_averaged) == 7
+
+
+def test_sampler_prefers_averaged_weights(diffusion_files, tmp_path) -> None:
+    """load_diffusion returns the averaged weights when the checkpoint holds
+    them, not the raw ones.
+    """
+    model_state = TrajectoryDenoiser(8).state_dict()
+    averaged = _shifted_floats(model_state)
+    checkpoint_path = tmp_path / "diffusion.pt"
+    save_checkpoint(
+        checkpoint_path,
+        {
+            "model_state": model_state,
+            "ema_model_state": averaged,
+            "code_version": layout.STAGING_CODE_VERSION,
+            "task": {
+                "coefficient_count": 8,
+                "basis_sha256": _sha256(diffusion_files["basis"]),
+                "predictor_sha256": _sha256(diffusion_files["predictor"]),
+            },
+        },
+    )
+    loaded = load_diffusion(
+        checkpoint_path,
+        diffusion_files["predictor"],
+        diffusion_files["basis"],
+        3,
+        0,
+    )
+    loaded_state = loaded.network.state_dict()
+    for key, value in averaged.items():
+        torch.testing.assert_close(loaded_state[key], value)
