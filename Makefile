@@ -1,3 +1,4 @@
+SHELL := bash
 PYTHON ?= python3
 # The formatter and linter live in a tool venv, not the project's Python.
 TOOLS ?= $(HOME)/venvs/tracker/bin
@@ -17,6 +18,8 @@ NEARBY_PREDICTIONS ?= data/predictions_nearby.npz
 NEARBY_RADIUS_METRES ?= 61
 SCORE_DIRECTORY ?= data/score
 ONNX ?= data/model.onnx
+SUBMISSION ?= data/run41_validation_submission/submission.binproto
+SUBSET ?=
 
 ROLLING_DIRECTORY ?= data/rolling
 ROLLING_SCENES ?= $(wordlist 1, 3, $(sort $(wildcard $(STAGED)/*.npz)))
@@ -39,7 +42,7 @@ EXPORT_THREADS ?= 4
 
 .DEFAULT_GOAL := help
 .PHONY: help install protos test check stage anchors train predict \
-	predict-nearby baseline score check-protos export live rolling
+	predict-nearby baseline score official check-protos export live rolling
 
 help: ## list the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | \
@@ -109,6 +112,21 @@ baseline: ## write the constant-velocity predictions
 score: ## score the checkpoint with Waymo's metrics, in Docker
 	$(PYTHON) scorer.py score $(CHECKPOINT) $(STAGED) \
 		$(SCORE_DIRECTORY)
+
+official: SHARDS = $(HOME)/data/womd/validation.tfrecord-*-of-00150
+official: ## Waymo's motion metrics on a submission, in Docker
+	shards=($(SHARDS)); mapped=(); \
+	for s in "$${shards[@]}"; do \
+		mapped+=("/womd/$${s#$(HOME)/data/womd/}"); \
+	done; \
+	docker build --platform linux/amd64 \
+		--build-context sdk=$(HOME)/waymo-data/waymo-open-dataset \
+		-f container/Dockerfile.official -t waymo-motion-eval container \
+	&& docker run --rm --platform linux/amd64 \
+		-v "$(CURDIR):/mnt:ro" -v "$(HOME)/data/womd:/womd:ro" \
+		waymo-motion-eval $(SUBSET) /mnt/$(SUBMISSION) "$${mapped[@]}" \
+		> $(dir $(SUBMISSION))official_metrics.txt \
+	&& cat $(dir $(SUBMISSION))official_metrics.txt
 
 check-protos: ## compare our protos with Waymo's, in Docker
 	$(PYTHON) scorer.py check-reader $(firstword $(SHARDS)) \

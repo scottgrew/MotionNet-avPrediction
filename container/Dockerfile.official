@@ -1,0 +1,30 @@
+# Waymo's own motion metrics, built from the SDK source at commit 99a4cb3.
+# The SDK arrives as the named build context "sdk", so the build is pinned.
+FROM --platform=linux/amd64 gcr.io/bazel-public/bazel:6.4.0
+
+# The base image runs as a non-root user; the copied tree must be writable.
+USER root
+
+COPY --from=sdk . /workspace/waymo-open-dataset
+
+WORKDIR /workspace/waymo-open-dataset/src
+
+COPY compute_motion_metrics_main.cc waymo_open_dataset/metrics/tools/
+
+RUN printf '%s\n' \
+    'cc_binary(' \
+    '    name = "compute_motion_metrics_main",' \
+    '    srcs = ["compute_motion_metrics_main.cc"],' \
+    '    deps = [' \
+    '        "//waymo_open_dataset/metrics:motion_metrics",' \
+    '        "//waymo_open_dataset/metrics:motion_metrics_utils",' \
+    '        "//waymo_open_dataset/protos:motion_submission_cc_proto",' \
+    '        "//waymo_open_dataset/protos:scenario_cc_proto",' \
+    '        "@com_google_absl//absl/container:flat_hash_map",' \
+    '    ],' \
+    ')' \
+    >> waymo_open_dataset/metrics/tools/BUILD
+
+RUN bazel build --jobs=4 -c opt //waymo_open_dataset/metrics/tools:compute_motion_metrics_main
+
+ENTRYPOINT ["/workspace/waymo-open-dataset/src/bazel-bin/waymo_open_dataset/metrics/tools/compute_motion_metrics_main"]
