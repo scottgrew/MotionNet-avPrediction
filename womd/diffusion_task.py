@@ -164,7 +164,8 @@ def load_diffusion(
     seed: int,
 ) -> DiffusionModel:
     """A trained denoiser for sampling, on CPU, with its basis and predictor
-    checked against the hashes its checkpoint recorded.
+    checked against the hashes its checkpoint recorded. Its weights are the
+    average when the checkpoint holds one, else the raw weights.
     """
     stored = load_checkpoint(checkpoint)
     task = stored.get("task") or {}
@@ -172,8 +173,9 @@ def load_diffusion(
     _check_sha256(predictor_checkpoint, task.get("predictor_sha256"))
     coefficient_count = task["coefficient_count"]
     network = TrajectoryDenoiser(coefficient_count)
-    check_model_state(network, stored["model_state"], checkpoint)
-    network.load_state_dict(stored["model_state"])
+    state = stored.get("ema_model_state", stored["model_state"])
+    check_model_state(network, state, checkpoint)
+    network.load_state_dict(state)
     network.eval()
     return DiffusionModel(
         network=network,
