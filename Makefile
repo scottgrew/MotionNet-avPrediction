@@ -25,6 +25,17 @@ SUBSET ?=
 ROLLING_DIRECTORY ?= data/rolling
 ROLLING_SCENES ?= $(wordlist 1, 3, $(sort $(wildcard $(STAGED)/*.npz)))
 
+FIRST ?= data/wds_eval/run41_shard0_pred.npz
+SECOND ?= data/wds_eval/v6_ema_pred.npz
+COUNT ?= 3
+CSV ?= data/wd_pick.csv
+SCENES_IDS ?=
+OUT ?= data/wd_view
+WD_REGRESSION ?= data/run41_session2/checkpoint.pt
+WD_DIFFUSION ?= data/diffusion_gpu2h_v6/checkpoint.pt
+WD_PREDICTOR ?= data/run41_session2/checkpoint.pt
+WD_BASIS ?= data/pca_basis_8s_k32.npz
+
 EPOCHS ?= 16
 DECAY_FROM_EPOCH ?= 11
 BATCH_SIZE ?= 64
@@ -43,7 +54,8 @@ EXPORT_THREADS ?= 4
 
 .DEFAULT_GOAL := help
 .PHONY: help install protos test check stage anchors fit-pca train predict \
-	predict-nearby baseline score official check-protos export live rolling
+	predict-nearby baseline score official check-protos export live rolling \
+	wd-pick wd-view
 
 help: ## list the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | \
@@ -147,3 +159,12 @@ live: ## play staged scenes with live predictions on ws://127.0.0.1:8765
 rolling: ## record every-step predictions as .mcap for Lichtblick
 	$(PYTHON) rolling.py $(CHECKPOINT) $(ROLLING_DIRECTORY) \
 		$(ROLLING_SCENES)
+
+wd-pick: ## scenes where two submissions' 8 s errors differ most
+	$(PYTHON) wd_pick.py $(FIRST) $(SECOND) $(STAGED) \
+		--count $(COUNT) --out $(CSV)
+
+wd-view: ## record scenes at step 10 for Lichtblick: SCENES_IDS=...
+	$(PYTHON) wd_view.py --regression $(WD_REGRESSION) \
+		--diffusion $(WD_DIFFUSION) --predictor $(WD_PREDICTOR) \
+		--basis $(WD_BASIS) --staged $(STAGED) $(OUT) $(SCENES_IDS)
