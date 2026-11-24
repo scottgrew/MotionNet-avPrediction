@@ -104,16 +104,15 @@ def _trajectory_basis_on(
     )
 
 
-def sample_modes(
+def sample_futures(
     network: TrajectoryDenoiser,
     basis: TrajectoryBasis,
     memory: Memory,
     schedule: Tensor,
     generator: torch.Generator,
-) -> tuple[Tensor, Tensor]:
-    """Each target's MODE_COUNT modes from SAMPLES_PER_TARGET sampled futures:
-    centres (targets, MODE_COUNT, 80, 2) in each target's own frame, and
-    shares (targets, MODE_COUNT), largest first.
+) -> Tensor:
+    """Each target's SAMPLES_PER_TARGET sampled futures, positions
+    (targets, SAMPLES_PER_TARGET, 80, 2) in each target's own frame.
     """
     target_count = memory.tokens.shape[0]
     device = memory.tokens.device
@@ -136,7 +135,15 @@ def sample_modes(
         return denoise(network, state, levels, memory)
 
     integrated = edm.heun_sample(integrate, initial, schedule)
-    positions = decode_positions(basis, integrated)
+    return decode_positions(basis, integrated)
+
+
+def modes_from_samples(positions: Tensor) -> tuple[Tensor, Tensor]:
+    """Each target's MODE_COUNT modes from its sampled futures (targets,
+    SAMPLES_PER_TARGET, 80, 2): centres (targets, MODE_COUNT, 80, 2) in each
+    target's own frame, and shares (targets, MODE_COUNT), largest first.
+    """
+    target_count = positions.shape[0]
     step_count = positions.shape[-2]
     centres = []
     shares = []
@@ -146,6 +153,28 @@ def sample_modes(
         centres.append(modes.centres.reshape(MODE_COUNT, step_count, 2))
         shares.append(modes.confidences)
     return torch.stack(centres), torch.stack(shares)
+
+
+def log_shares(shares: Tensor) -> Tensor:
+    """Mode shares as confidence logits. An empty mode counts as half a
+    sample, so its log share stays finite.
+    """
+    return torch.log(shares.clamp_min(0.5 / SAMPLES_PER_TARGET))
+
+
+def sample_modes(
+    network: TrajectoryDenoiser,
+    basis: TrajectoryBasis,
+    memory: Memory,
+    schedule: Tensor,
+    generator: torch.Generator,
+) -> tuple[Tensor, Tensor]:
+    """Each target's MODE_COUNT modes from SAMPLES_PER_TARGET sampled futures:
+    centres (targets, MODE_COUNT, 80, 2) in each target's own frame, and
+    shares (targets, MODE_COUNT), largest first.
+    """
+    positions = sample_futures(network, basis, memory, schedule, generator)
+    return modes_from_samples(positions)
 
 
 def _check_sha256(path: Path, recorded: str | None) -> None:

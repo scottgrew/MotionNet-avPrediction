@@ -22,6 +22,8 @@ from womd.diffusion_task import (
     DiffusionSettings,
     DiffusionTask,
     load_diffusion,
+    modes_from_samples,
+    sample_futures,
     sample_modes,
 )
 from womd.model import HIDDEN_DIM, Memory, MotionPredictor
@@ -307,6 +309,28 @@ def test_sample_modes_shapes_sorted_and_seeded(diffusion_files) -> None:
     again_centres, again_confidences = run(0)
     assert torch.equal(centres, again_centres)
     assert torch.equal(confidences, again_confidences)
+
+
+def test_split_sampling_matches_sample_modes(diffusion_files) -> None:
+    """Same seed: sample_modes equals modes_from_samples of sample_futures."""
+    network = TrajectoryDenoiser(8).eval()
+    basis = trajectory_basis(pca.load_basis(diffusion_files["basis"]), 8)
+    schedule = edm.karras_sigmas(3)
+    memory = Memory(
+        torch.randn(
+            2, 8, HIDDEN_DIM, generator=torch.Generator().manual_seed(1)
+        ),
+        torch.ones(2, 8, dtype=torch.bool),
+    )
+    whole = sample_modes(
+        network, basis, memory, schedule, torch.Generator().manual_seed(0)
+    )
+    positions = sample_futures(
+        network, basis, memory, schedule, torch.Generator().manual_seed(0)
+    )
+    split = modes_from_samples(positions)
+    assert torch.equal(whole[0], split[0])
+    assert torch.equal(whole[1], split[1])
 
 
 def test_diffusion_modes_finite_logits_with_an_empty_cluster(

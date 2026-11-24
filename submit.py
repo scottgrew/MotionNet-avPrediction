@@ -22,9 +22,9 @@ from womd import baseline, formats, frames, pruning, views
 from womd.checkpoint import load_predictor
 from womd.denoiser import encode_frozen
 from womd.diffusion_task import (
-    SAMPLES_PER_TARGET,
     DiffusionModel,
     load_diffusion,
+    log_shares,
     sample_modes,
 )
 from womd.formats import StagedFile, Submission
@@ -55,9 +55,7 @@ def diffusion_modes(model: DiffusionModel, batch: TargetInputs) -> Modes:
     centres, shares = sample_modes(
         model.network, model.basis, memory, model.schedule, model.generator
     )
-    # An empty mode counts as half a sample, so its log share stays finite.
-    floor = 0.5 / SAMPLES_PER_TARGET
-    return centres, torch.log(shares.clamp_min(floor))
+    return centres, log_shares(shares)
 
 
 def predict_scene(predict: Predict, scenario: StagedFile, tracks: ndarray):
