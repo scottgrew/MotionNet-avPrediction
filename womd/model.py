@@ -105,25 +105,6 @@ def two_layer_mlp(input_width: int) -> nn.Sequential:
     )
 
 
-def trajectory_head() -> nn.Sequential:
-    # Per future step, an x, y offset and an x, y log sigma.
-    return nn.Sequential(
-        nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
-        nn.ReLU(),
-        nn.Linear(FEEDFORWARD_DIM, 2 * layout.FUTURE_STEPS * 2),
-    )
-
-
-def confidence_head() -> nn.Sequential:
-    # There is no final bias because one bias shared by all modes
-    # cancels in the softmax over modes and could never be trained.
-    return nn.Sequential(
-        nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
-        nn.ReLU(),
-        nn.Linear(FEEDFORWARD_DIM, 1, bias=False),
-    )
-
-
 def predicted_type_index(history: Tensor) -> Tensor:
     """Each agent's predicted type index, from the one-hot object type at the
     current history step.
@@ -158,11 +139,11 @@ def anchor_lines(anchors: Tensor) -> Tensor:
 
 class ModeDecoder(nn.Module):
     """Decodes the 54 anchor-conditioned trajectory modes and their confidences
-    from the memory MotionPredictor.encode builds. Each object type has one
-    trajectory head and one confidence head. Each query is an embedding
-    of its anchor endpoint alone, so mode k always belongs to anchor k. The same
-    heads read the queries after every round, so training can ask every
-    round for a usable answer.
+    from the memory MotionPredictor.encode builds. The trajectory and confidence
+    heads share one hidden layer across object types; each type has its own
+    output layer. Each query is an embedding of its anchor endpoint alone, so
+    mode k always belongs to anchor k. The same heads read the queries after
+    every round, so training can ask every round for a usable answer.
     """
 
     def __init__(self, unit_anchors: Tensor) -> None:
@@ -185,11 +166,25 @@ class ModeDecoder(nn.Module):
             for _ in range(DECODER_ROUNDS)
         )
         self.head_norm = nn.LayerNorm(HIDDEN_DIM)
-        self.trajectory_heads = nn.ModuleList(
-            trajectory_head() for _ in range(layout.NUM_OBJECT_TYPES)
+        # Hidden layers shared by every object type; only the output layers are
+        # per type, so a rare type (cyclists are about 2% of targets) reuses
+        # what the common types train.
+        self.trajectory_hidden = nn.Sequential(
+            nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM), nn.ReLU()
         )
+        self.confidence_hidden = nn.Sequential(
+            nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM), nn.ReLU()
+        )
+        # Per future step, an x, y offset and an x, y log sigma.
+        self.trajectory_heads = nn.ModuleList(
+            nn.Linear(FEEDFORWARD_DIM, 2 * layout.FUTURE_STEPS * 2)
+            for _ in range(layout.NUM_OBJECT_TYPES)
+        )
+        # No bias: one bias shared by all modes cancels in the softmax over
+        # modes.
         self.confidence_heads = nn.ModuleList(
-            confidence_head() for _ in range(layout.NUM_OBJECT_TYPES)
+            nn.Linear(FEEDFORWARD_DIM, 1, bias=False)
+            for _ in range(layout.NUM_OBJECT_TYPES)
         )
 
     def decode(
@@ -206,8 +201,9 @@ class ModeDecoder(nn.Module):
         """
         queries = self.head_norm(queries)
         rows = torch.arange(queries.shape[0], device=queries.device)
+        trajectory_hidden = self.trajectory_hidden(queries)
         trajectory_out = torch.stack(
-            [head(queries) for head in self.trajectory_heads]
+            [head(trajectory_hidden) for head in self.trajectory_heads]
         )
         # Cast up so the cumulative sum below runs in float32 even under
         # mixed precision.
@@ -220,8 +216,9 @@ class ModeDecoder(nn.Module):
         log_sigma = log_sigma.clamp(
             MINIMUM_LOG_STANDARD_DEVIATION, MAXIMUM_LOG_STANDARD_DEVIATION
         )
+        confidence_hidden = self.confidence_hidden(queries)
         confidence_out = torch.stack(
-            [head(queries) for head in self.confidence_heads]
+            [head(confidence_hidden) for head in self.confidence_heads]
         )
         confidence_logits = confidence_out[type_index, rows].squeeze(-1)
         return ModePredictions(

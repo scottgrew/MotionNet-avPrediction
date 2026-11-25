@@ -1,5 +1,6 @@
-"""Per-class output heads: each object type has its own trajectory and
-confidence head, and a target only ever reads its own type's heads.
+"""Per-class output layers: the trajectory and confidence heads share their
+hidden layer across object types, and each type has its own output layer. A
+target only ever reads its own type's output layers.
 """
 
 import reference_implementations
@@ -76,3 +77,26 @@ def test_confidence_head_of_one_type_moves_only_that_type():
     changed = (before.confidence_logits != after.confidence_logits).any(1)
     assert torch.equal(changed, types == 2)
     assert torch.equal(before.trajectories, after.trajectories)
+
+
+def test_shared_hidden_layers_move_every_type():
+    inputs = batch()
+    network = predictor()
+    before = final_round(network, inputs)
+    with torch.no_grad():
+        decoder = network.mode_decoder
+        for hidden in (decoder.trajectory_hidden, decoder.confidence_hidden):
+            for parameter in hidden.parameters():
+                parameter.add_(torch.randn_like(parameter))
+    after = final_round(network, inputs)
+    moved = (before.trajectories != after.trajectories).flatten(1).any(1)
+    assert bool(moved.all())
+    assert bool(
+        (before.confidence_logits != after.confidence_logits).any(1).all()
+    )
+
+
+def test_output_layers_are_single_linear_layers():
+    decoder = predictor().mode_decoder
+    for heads in (decoder.trajectory_heads, decoder.confidence_heads):
+        assert all(isinstance(head, torch.nn.Linear) for head in heads)

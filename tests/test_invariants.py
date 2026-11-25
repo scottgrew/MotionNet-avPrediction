@@ -824,8 +824,8 @@ def test_zero_head_output_lands_on_the_anchor():
     predictor = model.MotionPredictor(unit_anchors).eval()
     with torch.no_grad():
         for head in predictor.mode_decoder.trajectory_heads:
-            head[-1].weight.zero_()
-            head[-1].bias.zero_()
+            head.weight.zero_()
+            head.bias.zero_()
     size = SyntheticSize(
         samples=layout.NUM_OBJECT_TYPES,
         agents=2,
@@ -1191,8 +1191,8 @@ def test_step_head_walks_a_line_or_an_arc():
     type_index = torch.zeros(1, dtype=torch.long)
     with torch.no_grad():
         # type_index is 0, so only the first type's head is read.
-        decoder.trajectory_heads[0][-1].weight.zero_()
-        head_bias = decoder.trajectory_heads[0][-1].bias
+        decoder.trajectory_heads[0].weight.zero_()
+        head_bias = decoder.trajectory_heads[0].bias
         bias = head_bias.view(2, layout.FUTURE_STEPS, 2)
         bias.zero_()
         bias[0, :, 0] = 0.5
