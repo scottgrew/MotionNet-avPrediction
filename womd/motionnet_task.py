@@ -1,4 +1,4 @@
-"""MotionNet as a TrainingTask for train.py's run machinery."""
+"""MotionNet as the model train.py trains."""
 
 from __future__ import annotations
 

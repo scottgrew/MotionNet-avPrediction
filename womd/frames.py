@@ -51,11 +51,6 @@ def directions_to_frame(directions: np.ndarray, heading: float) -> np.ndarray:
     return directions @ rotation_matrix(heading, directions.dtype)
 
 
-def directions_from_frame(directions: np.ndarray, heading: float) -> np.ndarray:
-    frame_directions = np.asarray(directions, dtype=np.float64)
-    return frame_directions @ rotation_matrix(heading).T
-
-
 def headings_to_frame(headings: np.ndarray, heading: float) -> np.ndarray:
     """Headings relative to the frame heading, wrapped to [-pi, pi)."""
     return wrap_to_pi(np.asarray(headings, dtype=np.float64) - heading)
