@@ -14,12 +14,12 @@ BASELINE_PREDICTIONS ?= data/constant_velocity_predictions.npz
 SUBMISSION ?= data/run41_validation_submission/submission.binproto
 SUBSET ?=
 
-EPOCHS ?= 16
-DECAY_FROM_EPOCH ?= 11
+EPOCHS ?= 17
+DECAY_FROM_EPOCH ?= 8
 BATCH_SIZE ?= 64
 WORKERS ?= 4
 PREFETCH ?= 4
-LEARNING_RATE ?= 5e-4
+LEARNING_RATE ?= 2e-4
 WARMUP_STEPS ?= 1000
 GRADIENT_CLIP_NORM ?= 250.0
 CHECKPOINT_EVERY_SECONDS ?= 300
