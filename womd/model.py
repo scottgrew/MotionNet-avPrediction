@@ -105,6 +105,25 @@ def two_layer_mlp(input_width: int) -> nn.Sequential:
     )
 
 
+def trajectory_head() -> nn.Sequential:
+    # Per future step, an x, y offset and an x, y log sigma.
+    return nn.Sequential(
+        nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
+        nn.ReLU(),
+        nn.Linear(FEEDFORWARD_DIM, 2 * layout.FUTURE_STEPS * 2),
+    )
+
+
+def confidence_head() -> nn.Sequential:
+    # There is no final bias because one bias shared by all modes
+    # cancels in the softmax over modes and could never be trained.
+    return nn.Sequential(
+        nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
+        nn.ReLU(),
+        nn.Linear(FEEDFORWARD_DIM, 1, bias=False),
+    )
+
+
 def predicted_type_index(history: Tensor) -> Tensor:
     """Each agent's predicted type index, from the one-hot object type at the
     current history step.
@@ -139,7 +158,8 @@ def anchor_lines(anchors: Tensor) -> Tensor:
 
 class ModeDecoder(nn.Module):
     """Decodes the 54 anchor-conditioned trajectory modes and their confidences
-    from the memory MotionPredictor.encode builds. Each query is an embedding
+    from the memory MotionPredictor.encode builds. Each object type has one
+    trajectory head and one confidence head. Each query is an embedding
     of its anchor endpoint alone, so mode k always belongs to anchor k. The same
     heads read the queries after every round, so training can ask every
     round for a usable answer.
@@ -165,30 +185,34 @@ class ModeDecoder(nn.Module):
             for _ in range(DECODER_ROUNDS)
         )
         self.head_norm = nn.LayerNorm(HIDDEN_DIM)
-        # Per future step, an x, y offset and an x, y log sigma.
-        self.trajectory_head = nn.Sequential(
-            nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
-            nn.ReLU(),
-            nn.Linear(FEEDFORWARD_DIM, 2 * layout.FUTURE_STEPS * 2),
+        self.trajectory_heads = nn.ModuleList(
+            trajectory_head() for _ in range(layout.NUM_OBJECT_TYPES)
         )
-        # There is no final bias because one bias shared by all modes
-        # cancels in the softmax over modes and could never be trained.
-        self.confidence_head = nn.Sequential(
-            nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM),
-            nn.ReLU(),
-            nn.Linear(FEEDFORWARD_DIM, 1, bias=False),
+        self.confidence_heads = nn.ModuleList(
+            confidence_head() for _ in range(layout.NUM_OBJECT_TYPES)
         )
 
-    def decode(self, queries: Tensor, anchors: Tensor, lines: Tensor):
+    def decode(
+        self,
+        queries: Tensor,
+        anchors: Tensor,
+        lines: Tensor,
+        type_index: Tensor,
+    ):
         """Trajectories and log sigmas (batch, modes, steps, 2) in metres and
         confidence logits (batch, modes) from one round's queries. lines is
-        anchor_lines(anchors), built once per forward pass.
+        anchor_lines(anchors), built once per forward pass. Each sample reads
+        the heads of its own object type, given by type_index (batch,).
         """
         queries = self.head_norm(queries)
+        rows = torch.arange(queries.shape[0], device=queries.device)
+        trajectory_out = torch.stack(
+            [head(queries) for head in self.trajectory_heads]
+        )
         # Cast up so the cumulative sum below runs in float32 even under
         # mixed precision.
         head_shape = queries.shape[:2] + (2, layout.FUTURE_STEPS, 2)
-        head_output = self.trajectory_head(queries).float().view(head_shape)
+        head_output = trajectory_out[type_index, rows].float().view(head_shape)
         step_displacements, log_sigma = head_output.unbind(dim=2)
         # A mode is its anchor's straight constant-speed line plus the running
         # sum of the predicted per-step offsets.
@@ -196,7 +220,10 @@ class ModeDecoder(nn.Module):
         log_sigma = log_sigma.clamp(
             MINIMUM_LOG_STANDARD_DEVIATION, MAXIMUM_LOG_STANDARD_DEVIATION
         )
-        confidence_logits = self.confidence_head(queries).squeeze(-1)
+        confidence_out = torch.stack(
+            [head(queries) for head in self.confidence_heads]
+        )
+        confidence_logits = confidence_out[type_index, rows].squeeze(-1)
         return ModePredictions(
             trajectories, log_sigma, confidence_logits, anchors
         )
@@ -214,7 +241,7 @@ class ModeDecoder(nn.Module):
             queries = decoder_round(
                 queries, normed_tokens, memory_key_padding_mask=padding
             )
-            per_round.append(self.decode(queries, anchors, lines))
+            per_round.append(self.decode(queries, anchors, lines, type_index))
         return per_round
 
 

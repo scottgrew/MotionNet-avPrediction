@@ -823,8 +823,9 @@ def test_zero_head_output_lands_on_the_anchor():
     )
     predictor = model.MotionPredictor(unit_anchors).eval()
     with torch.no_grad():
-        predictor.mode_decoder.trajectory_head[-1].weight.zero_()
-        predictor.mode_decoder.trajectory_head[-1].bias.zero_()
+        for head in predictor.mode_decoder.trajectory_heads:
+            head[-1].weight.zero_()
+            head[-1].bias.zero_()
     size = SyntheticSize(
         samples=layout.NUM_OBJECT_TYPES,
         agents=2,
@@ -1123,7 +1124,16 @@ def test_training_step_runs_on_staged_scenarios(tmp_path):
         for name, parameter in predictor.named_parameters()
         if parameter.grad is None or float(parameter.grad.abs().sum()) == 0.0
     ]
-    assert not starved, starved
+    # Each object type has its own output heads; a type absent from the
+    # batch leaves its heads without a gradient, and only those.
+    types = model.predicted_type_index(batch.agent_history[:, 0]).tolist()
+    absent = set(range(layout.NUM_OBJECT_TYPES)) - set(types)
+    unused = tuple(
+        f"mode_decoder.{heads}.{object_type}."
+        for heads in ("trajectory_heads", "confidence_heads")
+        for object_type in absent
+    )
+    assert all(name.startswith(unused) for name in starved), starved
     optimizer.step()
     progress = metrics.EpochProgress(
         torch.device("cpu"), loss.LossTerms._fields
@@ -1180,8 +1190,10 @@ def test_step_head_walks_a_line_or_an_arc():
     )
     type_index = torch.zeros(1, dtype=torch.long)
     with torch.no_grad():
-        decoder.trajectory_head[-1].weight.zero_()
-        bias = decoder.trajectory_head[-1].bias.view(2, layout.FUTURE_STEPS, 2)
+        # type_index is 0, so only the first type's head is read.
+        decoder.trajectory_heads[0][-1].weight.zero_()
+        head_bias = decoder.trajectory_heads[0][-1].bias
+        bias = head_bias.view(2, layout.FUTURE_STEPS, 2)
         bias.zero_()
         bias[0, :, 0] = 0.5
         straight = decoder(memory, type_index)[-1].trajectories

@@ -1,7 +1,7 @@
-"""Guardrail for the training-task refactor (D03a): MotionNet training on two
-staged scenes must reproduce, bit for bit, the scalars train.py gave before
-the refactor (frozen in tests/fixtures/train_frozen.json at diffusion-s1
-6d16dd9). One epoch on CPU with no workers, then the held-out pass.
+"""MotionNet training on two staged scenes must reproduce, bit for bit, the
+scalars frozen in tests/fixtures/train_frozen.json. One epoch on CPU with no
+workers, then the held-out pass. Re-freeze only when a change is meant to
+alter training.
 """
 
 import json
