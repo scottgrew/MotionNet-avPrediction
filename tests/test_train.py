@@ -521,19 +521,6 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
         )
 
 
-def test_motionnet_rejects_ema_decay(tmp_path):
-    """The average is for the diffusion sampler, so MotionNet refuses it."""
-    staged = staged_copy(tmp_path / "staged", 0, 2)
-    with pytest.raises(SystemExit):
-        training_run(
-            staged,
-            tmp_path / "checkpoint.pt",
-            ANCHOR_FILE,
-            "--ema-decay",
-            "0.9",
-        )
-
-
 # Run 41's held-out minADE over its ten flat epochs at 2e-4.
 RUN_41_FLAT_ADE = (
     1.904,

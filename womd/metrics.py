@@ -85,8 +85,8 @@ class EpochProgress:
         self.skipped_count = 0
         self.clipped_count = 0
         self.data_wait_seconds = 0.0
-        # Set by monitor_batch or add_pruned_errors. A task without a mode
-        # monitor (diffusion) never sets it, and its logs omit those fields.
+        # Set by monitor_batch or add_pruned_errors. Without either, the
+        # logs omit the mode fields.
         self.mode_monitored = False
         # Pre-clip global gradient norms of this epoch's finite steps.
         self.gradient_norms: list[float] = []

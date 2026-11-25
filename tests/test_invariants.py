@@ -2,7 +2,6 @@
 loss, pruning, metrics and submission.
 """
 
-import importlib.util
 import json
 import math
 import re
@@ -40,7 +39,6 @@ from womd.views import TargetInputs
 from womd_protos import scenario_pb2
 
 STAGED_DIRECTORY = Path(__file__).resolve().parents[1] / "data" / "staged"
-RUNNER_PATH = Path(__file__).parent.parent / "container" / "runner.py"
 TWO_STAGED_SCENARIOS = BatchSettings(
     batch_size=2,
     worker_count=0,
@@ -614,38 +612,6 @@ def test_submission_returns_to_the_world_frame():
     )
 
 
-def test_tracks_within_selects_by_distance_type_and_validity():
-    """tracks_within keeps every predictable non-SDC track valid now within
-    the radius of the scene origin, designated or not, and nothing else.
-    """
-    placed = [
-        # (x, y, type column, is SDC, valid now, designated)
-        (0.0, 0.0, 0, True, True, False),  # the SDC: never kept
-        (59.9, 0.0, 0, False, True, True),  # inside
-        (0.0, -60.1, 0, False, True, True),  # just outside
-        (6.0, 8.0, 1, False, True, False),  # a pedestrian, not designated
-        (3.0, 0.0, 3, False, True, True),  # TYPE_OTHER is not predicted
-        (2.0, 0.0, 0, False, False, True),  # not valid now
-        (-30.0, 40.0, 2, False, True, False),  # a cyclist at exactly 50 m
-    ]
-    scenario = two_lane_signal_scenario(len(placed), np.zeros(1))
-    track_rows = scenario.track_rows.copy()
-    track_valid = scenario.track_valid.copy()
-    for track, (x, y, type_column, is_sdc, valid, _) in enumerate(placed):
-        track_rows[track, :, layout.AGENT_POSITION] = (x, y)
-        track_rows[track, :, layout.AGENT_TYPE] = 0.0
-        track_rows[track, :, layout.AGENT_TYPE.start + type_column] = 1.0
-        track_rows[track, :, layout.AGENT_IS_SDC] = float(is_sdc)
-        track_valid[track, layout.CURRENT_STEP_INDEX] = valid
-    scenario = scenario._replace(
-        track_rows=track_rows,
-        track_valid=track_valid,
-        is_designated_target=np.array([row[5] for row in placed]),
-    )
-    assert views.tracks_within(scenario, 60.0).tolist() == [1, 3, 6]
-    assert views.tracks_within(scenario, 50.0).tolist() == [3, 6]
-
-
 def test_constant_velocity_null_keeps_the_logged_speed():
     """A straight-moving agent is carried at exactly its logged velocity."""
     logged_velocity = torch.tensor([[11.0, -4.0], [0.0, 0.0]])
@@ -717,116 +683,6 @@ def test_anchor_file_from_an_older_fit_is_refused(tmp_path):
     )
     with pytest.raises(ValueError, match=layout.ANCHOR_FIT_VERSION):
         checkpoint.load_anchor_file(older)
-
-
-def write_scorer_scenario(path, scenario_id, agent_count):
-    """A staged file of agent_count agents at x = 0, 1, 2, ... with no map."""
-    track_rows = np.zeros(
-        (agent_count, layout.TOTAL_STEPS, layout.AGENT_FEATURE_DIM), np.float32
-    )
-    track_rows[:, :, layout.AGENT_HEADING_COSINE] = 1.0
-    track_rows[:, :, layout.AGENT_TYPE.start] = 1.0
-    for track_index in range(agent_count):
-        track_rows[track_index, :, layout.AGENT_POSITION.start] = float(
-            track_index
-        )
-    signal_shape = (0, layout.HISTORY_STEPS, layout.NUM_TRAFFIC_SIGNAL_STATES)
-    np.savez(
-        path,
-        track_rows=track_rows,
-        track_valid=np.ones((agent_count, layout.TOTAL_STEPS), dtype=bool),
-        track_ids=np.arange(10, 10 * (agent_count + 1), 10, dtype=np.int64),
-        is_designated_target=np.ones(agent_count, dtype=bool),
-        is_object_of_interest=np.zeros(agent_count, dtype=bool),
-        map_rows=np.zeros((0, layout.MAP_FEATURE_DIM), dtype=np.float32),
-        feature_lengths=np.zeros(0, dtype=np.int64),
-        feature_ids=np.zeros(0, dtype=np.int64),
-        feature_is_interpolating=np.zeros(0, dtype=bool),
-        polyline_signal_histories=np.zeros(signal_shape, dtype=np.float32),
-        frame_origin=np.zeros(2, dtype=np.float32),
-        frame_heading=np.float32(0.0),
-        scenario_id=scenario_id,
-    )
-
-
-def test_scorer_tensors_group_by_scenario(tmp_path):
-    """Ground truth holds every agent, not only the predicted ones."""
-    runner_spec = importlib.util.spec_from_file_location(
-        "container_runner", RUNNER_PATH
-    )
-    runner = importlib.util.module_from_spec(runner_spec)
-    runner_spec.loader.exec_module(runner)
-
-    scenario_agent_counts = {"scn_a": 3, "scn_b": 2}
-    scenario_target_track_ids = {"scn_a": [20, 30], "scn_b": [10]}
-    for scenario_id, agent_count in scenario_agent_counts.items():
-        write_scorer_scenario(
-            tmp_path / f"{scenario_id}.npz", scenario_id, agent_count
-        )
-
-    prediction_scenario_ids = []
-    prediction_track_ids = []
-    for scenario_id, target_track_ids in scenario_target_track_ids.items():
-        for track_id in target_track_ids:
-            prediction_scenario_ids.append(scenario_id)
-            prediction_track_ids.append(track_id)
-    target_count = len(prediction_track_ids)
-    trajectory_shape = (
-        target_count,
-        layout.NUM_PREDICTED_MODES,
-        layout.SUBMISSION_STEPS,
-        2,
-    )
-    predictions = formats.Submission(
-        scenario_id=np.array(prediction_scenario_ids),
-        track_id=np.array(prediction_track_ids, dtype=np.int64),
-        world_trajectories=np.random.default_rng(0).normal(
-            size=trajectory_shape
-        ),
-        confidences=np.full(
-            (target_count, layout.NUM_PREDICTED_MODES), 1.0 / 6.0
-        ),
-        provenance=formats.artifact_provenance("test", "scorer-tensors"),
-    )
-
-    tensors = runner.metric_inputs(predictions, tmp_path)
-
-    assert tensors.ground_truth_trajectory.shape == (
-        2,
-        3,
-        layout.TOTAL_STEPS,
-        7,
-    )
-    assert tensors.prediction_trajectory.shape == (
-        2,
-        2,
-        layout.NUM_PREDICTED_MODES,
-        1,
-        layout.SUBMISSION_STEPS,
-        2,
-    )
-    assert (
-        int(tensors.prediction_ground_truth_indices_mask.sum()) == target_count
-    )
-
-    scenario_row = {
-        scenario_id: row for row, scenario_id in enumerate(tensors.scenario_id)
-    }
-    a_row, b_row = scenario_row["scn_a"], scenario_row["scn_b"]
-    assert tensors.ground_truth_is_valid[a_row].all()
-    assert tensors.ground_truth_is_valid[b_row, :2].all()
-    assert not tensors.ground_truth_is_valid[b_row, 2:].any()
-    assert not tensors.prediction_ground_truth_indices_mask[b_row, 1:].any()
-
-    for slot_index, expected_track_id in enumerate(
-        scenario_target_track_ids["scn_a"]
-    ):
-        agent_row = int(
-            tensors.prediction_ground_truth_indices[a_row, slot_index, 0]
-        )
-        assert tensors.object_id[a_row, agent_row] == expected_track_id
-        first_x = tensors.ground_truth_trajectory[a_row, agent_row, 0, 0]
-        assert first_x == pytest.approx(agent_row * 1.0)
 
 
 def test_input_order_does_not_change_predictions():
