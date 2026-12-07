@@ -4,10 +4,8 @@ one metre apart and traffic-light histories, all in the scene frame.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import NamedTuple
-
 import numpy as np
+from numpy import ndarray
 
 from womd import formats, frames, layout
 from womd.formats import StagedFile
@@ -23,44 +21,6 @@ Track = scenario_pb2.Track
 MapFeature = map_pb2.MapFeature
 
 
-class SceneFeature(NamedTuple):
-    points: np.ndarray  # (D, 2)
-    directions: np.ndarray  # (D, 2) unit vectors
-    crossing_codes: np.ndarray  # (D, 2) left and right boundary codes
-    kind_index: int
-
-
-class StagedMap(NamedTuple):
-    """The map features of a scenario, all dots in one array and then one
-    entry per feature.
-    """
-
-    map_rows: np.ndarray  # (D, 32)
-    feature_lengths: np.ndarray  # (F,) dots per feature
-    feature_ids: np.ndarray  # (F,)
-    polyline_signal_histories: np.ndarray  # (F, 11, 9)
-    feature_is_interpolating: np.ndarray  # (F,)
-
-
-class TrafficSignals(NamedTuple):
-    """Per signalled lane, its one-hot state history over the history steps
-    and its stop point in world coordinates.
-    """
-
-    histories: dict[int, np.ndarray]  # lane id to (11, 9)
-    stop_points: dict[int, np.ndarray]  # lane id to (2,)
-
-
-def empty_staged_map() -> StagedMap:
-    return StagedMap(
-        map_rows=np.zeros((0, layout.MAP_FEATURE_DIM)),
-        feature_lengths=np.zeros(0, dtype=np.int64),
-        feature_ids=np.zeros(0, dtype=np.int64),
-        polyline_signal_histories=np.zeros((0,) + SIGNAL_HISTORY_SHAPE),
-        feature_is_interpolating=np.zeros(0, dtype=bool),
-    )
-
-
 def scene_frame(scenario: scenario_pb2.Scenario) -> Frame:
     """The scene frame, the self-driving car's world position and heading at
     the current step.
@@ -73,31 +33,21 @@ def scene_frame(scenario: scenario_pb2.Scenario) -> Frame:
     return Frame(origin, sdc_state.heading)
 
 
-def type_one_hot(track: Track) -> np.ndarray:
-    """The track's object type as a one-hot over AGENT_TYPES, with every type
-    the model does not predict counted as TYPE_OTHER.
-    """
-    type_name = Track.ObjectType.Name(track.object_type)
-    if type_name not in layout.AGENT_TYPES:
-        type_name = "TYPE_OTHER"
-    one_hot = np.zeros(layout.NUM_AGENT_TYPES)
-    one_hot[layout.AGENT_TYPES.index(type_name)] = 1.0
-    return one_hot
-
-
-def track_rows(track: Track, frame: Frame, is_sdc: bool) -> np.ndarray:
+def track_rows(track: Track, frame: Frame, is_sdc: bool) -> ndarray:
     """One agent row per step for a track, in the scene frame; the row layout
     is drawn in womd/layout.py.
     """
     states = track.states
     positions = np.array([[state.center_x, state.center_y] for state in states])
     headings = np.array([state.heading for state in states])
-    velocities = np.array(
-        [[state.velocity_x, state.velocity_y] for state in states]
-    )
-    dimensions = np.array([[state.length, state.width] for state in states])
-
+    velocities = np.array([[s.velocity_x, s.velocity_y] for s in states])
     scene_headings = frames.headings_to_frame(headings, frame.heading)
+    # The predicted types are proto values 1 to 3 and the first three columns;
+    # every other type is the last column.
+    type_column = track.object_type - 1
+    if not 0 <= type_column < layout.NUM_OBJECT_TYPES:
+        type_column = layout.NUM_OBJECT_TYPES
+
     rows = np.zeros((layout.TOTAL_STEPS, layout.AGENT_FEATURE_DIM))
     rows[:, layout.AGENT_POSITION] = frames.positions_to_frame(positions, frame)
     rows[:, layout.AGENT_HEADING_COSINE] = np.cos(scene_headings)
@@ -105,17 +55,13 @@ def track_rows(track: Track, frame: Frame, is_sdc: bool) -> np.ndarray:
     rows[:, layout.AGENT_VELOCITY] = frames.directions_to_frame(
         velocities, frame.heading
     )
-    rows[:, layout.AGENT_DIMENSIONS] = dimensions
-    rows[:, layout.AGENT_TYPE] = type_one_hot(track)
+    rows[:, layout.AGENT_DIMENSIONS] = [[s.length, s.width] for s in states]
+    rows[:, layout.AGENT_TYPE.start + type_column] = 1.0
     rows[:, layout.AGENT_IS_SDC] = float(is_sdc)
     return rows
 
 
-def track_valid(track: Track) -> np.ndarray:
-    return np.array([state.valid for state in track.states])
-
-
-def feature_points(feature: MapFeature) -> np.ndarray | None:
+def feature_points(feature: MapFeature) -> ndarray | None:
     """One map feature's raw world-frame points (N, 2), or None if the
     feature has no usable geometry.
     """
@@ -137,40 +83,25 @@ def feature_points(feature: MapFeature) -> np.ndarray | None:
     return np.array([[point.x, point.y] for point in raw_points])
 
 
-def without_consecutive_duplicates(points: np.ndarray) -> np.ndarray:
-    """Drops repeated vertices so arc length along the polyline is strictly
-    increasing before interpolation.
-    """
-    if len(points) < 2:
-        return points
-    keep = [0]
-    for index in range(1, len(points)):
-        if not np.array_equal(points[index], points[keep[-1]]):
-            keep.append(index)
-    return points[keep]
-
-
-def arc_lengths(points: np.ndarray) -> np.ndarray:
+def arc_lengths(points: ndarray) -> ndarray:
     """Cumulative arc length along a polyline, starting at 0."""
     segment_lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
     return np.concatenate([[0.0], np.cumsum(segment_lengths)])
 
 
-def sample_distances(lengths: np.ndarray) -> np.ndarray:
+def sample_distances(lengths: ndarray) -> ndarray:
     """Arc lengths to resample at, one per metre plus the final endpoint."""
     spacing = layout.MAP_POINT_SPACING_METRES
     return np.append(np.arange(0.0, lengths[-1], spacing), lengths[-1])
 
 
-def resample_polyline(points: np.ndarray) -> np.ndarray:
+def resample_polyline(points: ndarray) -> ndarray:
     """The polyline's points one metre apart along its length, by linear
     interpolation of x and y against arc length.
     """
-    if len(points) < 2:
-        return points
-    points = without_consecutive_duplicates(points)
-    if len(points) < 2:
-        return points[:1]
+    # A repeated vertex adds no length and would leave np.interp two answers.
+    is_new = (points[1:] != points[:-1]).any(axis=1)
+    points = points[np.concatenate([[True], is_new])]
     lengths = arc_lengths(points)
     if lengths[-1] == 0.0:
         return points[:1]
@@ -180,7 +111,7 @@ def resample_polyline(points: np.ndarray) -> np.ndarray:
     return np.stack([resampled_x, resampled_y], axis=1)
 
 
-def polyline_directions(points: np.ndarray) -> np.ndarray:
+def polyline_directions(points: ndarray) -> ndarray:
     """Unit direction per point along a polyline; the last point repeats the
     final segment's direction and a zero-length step repeats the one before.
     """
@@ -199,7 +130,7 @@ def polyline_directions(points: np.ndarray) -> np.ndarray:
     return np.concatenate([directions, directions[-1:]])
 
 
-def crossing_codes(feature: MapFeature, lengths: np.ndarray) -> np.ndarray:
+def crossing_codes(feature: MapFeature, lengths: ndarray) -> ndarray:
     """Per-dot left and right boundary crossing codes for a lane feature, 0 for
     no boundary and otherwise 1 + the road line type. The raw points' arc
     lengths place each boundary segment on the resampled dots.
@@ -208,9 +139,9 @@ def crossing_codes(feature: MapFeature, lengths: np.ndarray) -> np.ndarray:
     codes = np.zeros((len(distances), 2))
     if feature.WhichOneof("feature_data") != "lane":
         return codes
-    for side_index, side_name in enumerate(layout.LANE_SIDES):
+    for side_index, side_name in enumerate(("left", "right")):
         for segment in getattr(feature.lane, f"{side_name}_boundaries"):
-            if segment.boundary_type >= len(layout.ROAD_LINE_TYPES):
+            if segment.boundary_type >= layout.NUM_ROAD_LINE_TYPES:
                 raise ValueError(
                     f"lane {feature.id}: unknown boundary type"
                     f" {segment.boundary_type}"
@@ -223,140 +154,67 @@ def crossing_codes(feature: MapFeature, lengths: np.ndarray) -> np.ndarray:
     return codes
 
 
-def feature_in_scene(feature: MapFeature, frame: Frame) -> SceneFeature | None:
-    """Resamples a map feature to one-metre dots, derives directions and
-    crossing codes, and keeps the dots inside the staging radius.
+def map_rows(
+    feature: MapFeature, frame: Frame, stop_points: dict[int, ndarray]
+) -> ndarray | None:
+    """The feature's rows inside the staging radius, None when it has no usable
+    geometry or no dot inside.
     """
     points = feature_points(feature)
     if points is None:
         return None
-    lengths = arc_lengths(points)
     spaced = resample_polyline(points)
     directions = polyline_directions(spaced)
-    codes = crossing_codes(feature, lengths)
-    scene_points = frames.positions_to_frame(spaced, frame)
-    scene_directions = frames.directions_to_frame(directions, frame.heading)
-    inside = (
-        np.linalg.norm(scene_points, axis=1)
-        <= layout.STAGING_CROP_RADIUS_METRES
+    codes = crossing_codes(feature, arc_lengths(points))
+    kind_name = feature.WhichOneof("feature_data")
+    kind_index = layout.MAP_POLYLINE_KINDS.index(kind_name)
+    rows = np.zeros((len(spaced), layout.MAP_FEATURE_DIM))
+    rows[:, layout.MAP_POSITION] = frames.positions_to_frame(spaced, frame)
+    rows[:, layout.MAP_DIRECTION] = frames.directions_to_frame(
+        directions, frame.heading
     )
-    return SceneFeature(
-        scene_points[inside],
-        scene_directions[inside],
-        codes[inside],
-        layout.MAP_POLYLINE_KINDS.index(feature.WhichOneof("feature_data")),
-    )
+    rows[:, layout.MAP_KIND.start + kind_index] = 1.0
+    rows[:, layout.MAP_LEFT_BOUNDARY_CROSSING] = codes[:, 0]
+    rows[:, layout.MAP_RIGHT_BOUNDARY_CROSSING] = codes[:, 1]
+    if kind_name == "lane":
+        if feature.id in stop_points:
+            rows[:, layout.MAP_STOP_POINT] = frames.positions_to_frame(
+                stop_points[feature.id], frame
+            )
+        rows[:, layout.MAP_LANE_TYPE.start + feature.lane.type] = 1.0
+        rows[:, layout.MAP_SPEED_LIMIT] = feature.lane.speed_limit_mph
+    elif kind_name == "road_line":
+        rows[:, layout.MAP_BOUNDARY_TYPE.start + feature.road_line.type] = 1.0
+    elif kind_name == "road_edge":
+        first_edge_column = (
+            layout.MAP_BOUNDARY_TYPE.start + layout.NUM_ROAD_LINE_TYPES
+        )
+        rows[:, first_edge_column + feature.road_edge.type] = 1.0
+    distances = np.linalg.norm(rows[:, layout.MAP_POSITION], axis=1)
+    rows = rows[distances <= layout.STAGING_CROP_RADIUS_METRES]
+    return rows if len(rows) else None
 
 
-def traffic_signals(scenario: scenario_pb2.Scenario) -> TrafficSignals:
-    histories: dict[int, np.ndarray] = {}
-    stop_points: dict[int, np.ndarray] = {}
+def traffic_signals(
+    scenario: scenario_pb2.Scenario,
+) -> tuple[dict[int, ndarray], dict[int, ndarray]]:
+    """Lane id to one-hot history (11, 9), and lane id to its first stop point
+    in world coordinates.
+    """
+    histories: dict[int, ndarray] = {}
+    stop_points: dict[int, ndarray] = {}
     history_states = scenario.dynamic_map_states[: layout.HISTORY_STEPS]
     for step_index, dynamic_state in enumerate(history_states):
         for lane_state in dynamic_state.lane_states:
-            state_name = map_pb2.TrafficSignalLaneState.State.Name(
-                lane_state.state
-            )
-            state_index = layout.TRAFFIC_SIGNAL_STATES.index(state_name)
             history = histories.setdefault(
                 lane_state.lane, np.zeros(SIGNAL_HISTORY_SHAPE)
             )
-            history[step_index, state_index] = 1.0
+            history[step_index, lane_state.state] = 1.0
             stop_point = np.array(
                 [lane_state.stop_point.x, lane_state.stop_point.y]
             )
             stop_points.setdefault(lane_state.lane, stop_point)
-    return TrafficSignals(histories, stop_points)
-
-
-def is_interpolating(feature: MapFeature) -> bool:
-    is_lane = feature.WhichOneof("feature_data") == "lane"
-    return is_lane and feature.lane.interpolating
-
-
-class MapStager:
-    """Turns map features into staged rows, in one scene frame and with that
-    scenario's traffic signals.
-    """
-
-    def __init__(self, frame: Frame, signals: TrafficSignals) -> None:
-        self.frame = frame
-        self.signals = signals
-
-    def rows(self, feature: MapFeature) -> np.ndarray | None:
-        """One map row per dot of the feature, with the columns of its kind
-        filled; the row layout is drawn in womd/layout.py.
-        """
-        scene_feature = feature_in_scene(feature, self.frame)
-        if scene_feature is None or len(scene_feature.points) == 0:
-            return None
-        kind_name = layout.MAP_POLYLINE_KINDS[scene_feature.kind_index]
-        rows = np.zeros((len(scene_feature.points), layout.MAP_FEATURE_DIM))
-        rows[:, layout.MAP_POSITION] = scene_feature.points
-        rows[:, layout.MAP_DIRECTION] = scene_feature.directions
-        rows[:, layout.MAP_KIND.start + scene_feature.kind_index] = 1.0
-        rows[:, layout.MAP_LEFT_BOUNDARY_CROSSING] = (
-            scene_feature.crossing_codes[:, 0]
-        )
-        rows[:, layout.MAP_RIGHT_BOUNDARY_CROSSING] = (
-            scene_feature.crossing_codes[:, 1]
-        )
-
-        if kind_name == "lane":
-            if feature.id in self.signals.stop_points:
-                stop_point = self.signals.stop_points[feature.id]
-                rows[:, layout.MAP_STOP_POINT] = frames.positions_to_frame(
-                    stop_point, self.frame
-                )
-            rows[:, layout.MAP_LANE_TYPE.start + feature.lane.type] = 1.0
-            rows[:, layout.MAP_SPEED_LIMIT] = feature.lane.speed_limit_mph
-        elif kind_name == "road_line":
-            rows[:, layout.MAP_BOUNDARY_TYPE.start + feature.road_line.type] = (
-                1.0
-            )
-        elif kind_name == "road_edge":
-            first_edge_column = layout.MAP_BOUNDARY_TYPE.start + len(
-                layout.ROAD_LINE_TYPES
-            )
-            rows[:, first_edge_column + feature.road_edge.type] = 1.0
-        return rows
-
-    def signal_history(self, feature: MapFeature) -> np.ndarray:
-        """A lane feature's signal history, or all zeros if it is not a lane
-        or carries no signal.
-        """
-        is_lane = feature.WhichOneof("feature_data") == "lane"
-        if is_lane and feature.id in self.signals.histories:
-            return self.signals.histories[feature.id]
-        return np.zeros(SIGNAL_HISTORY_SHAPE)
-
-    def staged(self, features: Iterable[MapFeature]) -> StagedMap:
-        """Every feature with usable geometry, as one row array plus the
-        per-feature entries.
-        """
-        rows_per_feature = []
-        kept = []
-        for feature in features:
-            rows = self.rows(feature)
-            if rows is None:
-                continue
-            rows_per_feature.append(rows)
-            kept.append(feature)
-        if not kept:
-            return empty_staged_map()
-        histories = [self.signal_history(feature) for feature in kept]
-        lengths = [len(rows) for rows in rows_per_feature]
-        return StagedMap(
-            map_rows=np.concatenate(rows_per_feature),
-            feature_lengths=np.array(lengths, dtype=np.int64),
-            feature_ids=np.array(
-                [feature.id for feature in kept], dtype=np.int64
-            ),
-            polyline_signal_histories=np.stack(histories),
-            feature_is_interpolating=np.array(
-                [is_interpolating(feature) for feature in kept]
-            ),
-        )
+    return histories, stop_points
 
 
 def worst_spacing_deviation(scenario: scenario_pb2.Scenario) -> float:
@@ -368,6 +226,7 @@ def worst_spacing_deviation(scenario: scenario_pb2.Scenario) -> float:
 
 
 def staged_file(scenario: scenario_pb2.Scenario) -> StagedFile:
+    """Everything the later steps read from one scenario."""
     if scenario.current_time_index != layout.CURRENT_STEP_INDEX:
         raise ValueError(
             f"current_time_index {scenario.current_time_index},"
@@ -375,32 +234,47 @@ def staged_file(scenario: scenario_pb2.Scenario) -> StagedFile:
         )
     frame = scene_frame(scenario)
     tracks = scenario.tracks
-    sdc_index = scenario.sdc_track_index
-    designated = {
-        required.track_index for required in scenario.tracks_to_predict
-    }
-    interest_ids = set(scenario.objects_of_interest)
-    rows = []
-    for index, track in enumerate(tracks):
-        rows.append(track_rows(track, frame, is_sdc=index == sdc_index))
-    stager = MapStager(frame, traffic_signals(scenario))
-    scene_map = stager.staged(scenario.map_features)
-    histories = scene_map.polyline_signal_histories
+    agent_rows = [
+        track_rows(track, frame, is_sdc=index == scenario.sdc_track_index)
+        for index, track in enumerate(tracks)
+    ]
+    track_ids = np.array([track.id for track in tracks], dtype=np.int64)
+    is_designated = np.zeros(len(tracks), dtype=bool)
+    is_designated[[t.track_index for t in scenario.tracks_to_predict]] = True
+
+    histories, stop_points = traffic_signals(scenario)
+    no_light = np.zeros(SIGNAL_HISTORY_SHAPE)
+    # The empty first block lets a scene with no map concatenate too.
+    dots = [np.zeros((0, layout.MAP_FEATURE_DIM))]
+    lights = []
+    feature_ids = []
+    is_interpolating = []
+    for feature in scenario.map_features:
+        rows = map_rows(feature, frame, stop_points)
+        if rows is None:
+            continue
+        is_lane = feature.WhichOneof("feature_data") == "lane"
+        dots.append(rows)
+        lights.append(
+            histories.get(feature.id, no_light) if is_lane else no_light
+        )
+        feature_ids.append(feature.id)
+        is_interpolating.append(is_lane and feature.lane.interpolating)
     return StagedFile(
-        track_rows=np.stack(rows).astype(np.float32),
-        track_valid=np.stack([track_valid(track) for track in tracks]),
-        track_ids=np.array([track.id for track in tracks], dtype=np.int64),
-        is_designated_target=np.array(
-            [i in designated for i in range(len(tracks))]
+        track_rows=np.stack(agent_rows).astype(np.float32),
+        track_valid=np.array([[s.valid for s in t.states] for t in tracks]),
+        track_ids=track_ids,
+        is_designated_target=is_designated,
+        is_object_of_interest=np.isin(
+            track_ids, np.array(scenario.objects_of_interest, dtype=np.int64)
         ),
-        is_object_of_interest=np.array(
-            [track.id in interest_ids for track in tracks]
+        map_rows=np.concatenate(dots).astype(np.float32),
+        feature_lengths=np.array([len(d) for d in dots[1:]], dtype=np.int64),
+        feature_ids=np.array(feature_ids, dtype=np.int64),
+        feature_is_interpolating=np.array(is_interpolating, dtype=bool),
+        polyline_signal_histories=np.array(lights, dtype=np.float32).reshape(
+            -1, *SIGNAL_HISTORY_SHAPE
         ),
-        map_rows=scene_map.map_rows.astype(np.float32),
-        feature_lengths=scene_map.feature_lengths,
-        feature_ids=scene_map.feature_ids,
-        feature_is_interpolating=scene_map.feature_is_interpolating,
-        polyline_signal_histories=histories.astype(np.float32),
         frame_origin=frame.origin.astype(np.float32),
         frame_heading=np.float32(frame.heading),
         scenario_id=scenario.scenario_id,

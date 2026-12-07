@@ -189,7 +189,11 @@ def test_kernel_command_line_parses(tmp_path):
     np.savez(
         anchors_path,
         unit_anchors=np.zeros(anchor_shape, dtype=np.float32),
-        provenance=formats.anchor_provenance("kernel-interface-test"),
+        provenance=formats.artifact_provenance(
+            "fit_anchors.py",
+            "kernel-interface-test",
+            anchor_fit=layout.ANCHOR_FIT_VERSION,
+        ),
     )
     value_of_flag = {
         "--anchors": str(anchors_path),

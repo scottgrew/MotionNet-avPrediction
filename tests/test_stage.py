@@ -11,7 +11,7 @@ import pytest
 import tensorflow
 
 import stage
-from womd import layout
+from womd import layout, store
 from womd_protos import map_pb2, scenario_pb2
 
 STAGING_PIN_PATH = Path(__file__).parent / "staging_pinned.json"
@@ -121,9 +121,9 @@ def stage_fixture(tmp_path):
     write_shard(shard_path, [build_fixture_scenario("pin00001")])
     output_directory = tmp_path / "staged"
     output_directory.mkdir()
-    stager = stage.Stager(output_directory, skip_existing=False)
-    stager.shard(shard_path)
-    return np.load(stager.written[0])
+    stage.stage_shard(shard_path, output_directory, skip_existing=False)
+    written = sorted(output_directory.glob("*.npz"))
+    return np.load(written[0])
 
 
 def pinned_dtype(array):
@@ -166,17 +166,21 @@ def test_staging_names_files_by_scenario_id(tmp_path):
     output_directory = tmp_path / "staged"
     output_directory.mkdir()
 
-    stager = stage.Stager(output_directory, skip_existing=False)
-    stager.shard(first_shard)
-    stager.shard(second_shard)
-
-    assert sorted(path.name for path in stager.written) == [
+    spacing_deviations, _ = stage.stage_shard(
+        first_shard, output_directory, skip_existing=False
+    )
+    more_deviations, _ = stage.stage_shard(
+        second_shard, output_directory, skip_existing=False
+    )
+    spacing_deviations.extend(more_deviations)
+    written = sorted(output_directory.glob("*.npz"))
+    assert sorted(path.name for path in written) == [
         "aaa111.npz",
         "bbb222.npz",
         "ccc333.npz",
     ]
-    assert all(path.exists() for path in stager.written)
-    assert len(stager.spacing_deviations) == len(stager.written)
+    assert all(path.exists() for path in written)
+    assert len(spacing_deviations) == len(written)
 
 
 def test_duplicate_scenario_ids_are_refused(tmp_path):
@@ -190,10 +194,34 @@ def test_duplicate_scenario_ids_are_refused(tmp_path):
     output_directory = tmp_path / "staged"
     output_directory.mkdir()
 
-    stager = stage.Stager(output_directory, skip_existing=False)
-    stager.shard(first_shard)
+    stage.stage_shard(first_shard, output_directory, skip_existing=False)
     with pytest.raises(FileExistsError):
-        stager.shard(second_shard)
+        stage.stage_shard(second_shard, output_directory, skip_existing=False)
+
+
+def test_only_lanes_carry_a_light():
+    """The signalled lane keeps its light history; a road edge with the same id
+    and the neighbouring lane carry none.
+    """
+    scenario = build_fixture_scenario("light001")
+    for feature in scenario.map_features:
+        if feature.WhichOneof("feature_data") == "road_edge":
+            feature.id = 7
+    staged = store.staged_file(scenario)
+    expected = np.zeros_like(staged.polyline_signal_histories)
+    expected[0, 0, map_pb2.TrafficSignalLaneState.LANE_STATE_GO] = 1.0
+    assert staged.feature_ids.tolist() == [7, 9, 7, 10]
+    assert np.array_equal(staged.polyline_signal_histories, expected)
+
+
+def test_scene_without_a_map_stages_empty_arrays():
+    scenario = build_fixture_scenario("nomap001")
+    del scenario.map_features[:]
+    staged = store.staged_file(scenario)
+    assert staged.map_rows.shape == (0, layout.MAP_FEATURE_DIM)
+    no_signals = (0, *layout.SIGNAL_HISTORY_SHAPE)
+    assert staged.polyline_signal_histories.shape == no_signals
+    assert staged.feature_lengths.shape == (0,)
 
 
 def test_staged_structure_matches_pin(tmp_path):

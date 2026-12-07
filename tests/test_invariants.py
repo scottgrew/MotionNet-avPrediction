@@ -36,7 +36,7 @@ from womd.frames import Frame
 from womd.model import ModePredictions
 from womd.pipeline import BatchSettings
 from womd.views import TargetInputs
-from womd_protos import scenario_pb2
+from womd_protos import map_pb2, scenario_pb2
 
 STAGED_DIRECTORY = Path(__file__).resolve().parents[1] / "data" / "staged"
 TWO_STAGED_SCENARIOS = BatchSettings(
@@ -150,7 +150,7 @@ def test_agent_frame_x_axis_points_ahead():
 def test_heading_wrap_stays_in_range():
     """Wrapped angles land in the half-open range from -pi to pi."""
     angles = np.array([-7.0, -np.pi, 0.0, np.pi, 7.0, 100.0])
-    wrapped = frames.wrap_to_pi(angles)
+    wrapped = frames.headings_to_frame(angles, 0.0)
     assert (wrapped >= -np.pi).all() and (wrapped < np.pi).all()
 
 
@@ -324,11 +324,11 @@ def test_bounded_chunk_search_matches_a_full_sort():
             now = scenario.track_rows[target, layout.CURRENT_STEP_INDEX]
             velocity = now[layout.AGENT_VELOCITY]
             travel = velocity * layout.FUTURE_HORIZON_SECONDS
-            scene_path = views.ScenePath(now[layout.AGENT_POSITION], travel)
+            start = now[layout.AGENT_POSITION]
             expected = reference_implementations.nearest_chunks_full_sort(
-                chunks, scene_path
+                chunks, start, travel
             )
-            chosen = views.nearest_chunks(chunks, scene_path)
+            chosen = views.nearest_chunks(chunks, start, travel)
             assert np.array_equal(chosen, expected), path.name
 
     # 200 chunks on each of four points 10 m away, then 200 at 40 m: the
@@ -339,11 +339,10 @@ def test_bounded_chunk_search_matches_a_full_sort():
     chunks = one_dot_chunks(shuffled)
     standing = np.zeros(2, np.float32)
     for travel in (np.zeros(2, np.float32), np.array([0.0, 30.0], np.float32)):
-        scene_path = views.ScenePath(standing, travel)
         expected = reference_implementations.nearest_chunks_full_sort(
-            chunks, scene_path
+            chunks, standing, travel
         )
-        chosen = views.nearest_chunks(chunks, scene_path)
+        chosen = views.nearest_chunks(chunks, standing, travel)
         assert np.array_equal(chosen, expected)
 
 
@@ -671,7 +670,11 @@ def test_anchor_file_from_an_older_fit_is_refused(tmp_path):
     np.savez(
         current,
         unit_anchors=anchors,
-        provenance=formats.anchor_provenance("unit-test-source"),
+        provenance=formats.artifact_provenance(
+            "fit_anchors.py",
+            "unit-test-source",
+            anchor_fit=layout.ANCHOR_FIT_VERSION,
+        ),
     )
     assert checkpoint.load_anchor_file(current).shape == anchor_shape
 
@@ -760,8 +763,8 @@ def test_lane_chunks_carry_their_light():
     """
     signal_shape = (layout.HISTORY_STEPS, layout.NUM_TRAFFIC_SIGNAL_STATES)
     signalled_history = np.zeros(signal_shape, dtype=np.float32)
-    stop_column = layout.TRAFFIC_SIGNAL_STATES.index("LANE_STATE_STOP")
-    go_column = layout.TRAFFIC_SIGNAL_STATES.index("LANE_STATE_GO")
+    stop_column = map_pb2.TrafficSignalLaneState.LANE_STATE_STOP
+    go_column = map_pb2.TrafficSignalLaneState.LANE_STATE_GO
     signalled_history[:8, stop_column] = 1.0
     signalled_history[8:, go_column] = 1.0
     scenario = two_lane_signal_scenario(3, signalled_history)

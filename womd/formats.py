@@ -17,14 +17,13 @@ from numpy import ndarray
 
 from womd.frames import Frame
 from womd.layout import (
-    ANCHOR_FIT_VERSION,
     NUM_PREDICTED_MODES,
     STAGING_CODE_VERSION,
     SUBMISSION_FUTURE_INDICES,
 )
 
 
-def artifact_provenance(producer: str, source: Path | str) -> str:
+def artifact_provenance(producer: str, source: Path | str, **extra: str) -> str:
     """The JSON stamp saved into each artifact, naming the code version, the
     script that wrote it and what it was made from.
     """
@@ -32,14 +31,9 @@ def artifact_provenance(producer: str, source: Path | str) -> str:
         "code_version": STAGING_CODE_VERSION,
         "producer": producer,
         "source": str(source),
+        **extra,
     }
     return json.dumps(stamp)
-
-
-def anchor_provenance(source: Path | str) -> str:
-    """fit_anchors.py's stamp, which also names the anchor fit version."""
-    stamp = json.loads(artifact_provenance("fit_anchors.py", source))
-    return json.dumps({**stamp, "anchor_fit": ANCHOR_FIT_VERSION})
 
 
 def check_provenance(stamp: Any, path: Path | str, hint: str) -> dict[str, str]:
@@ -62,15 +56,6 @@ def check_provenance(stamp: Any, path: Path | str, hint: str) -> dict[str, str]:
     return provenance
 
 
-def read_in_one_call(path: Path | str) -> io.BytesIO:
-    """The whole file from one read call, for np.load to parse in memory.
-    np.load on a path makes a seek and a read per zip member, and each of
-    those calls waits on Kaggle's /kaggle/input mount.
-    """
-    file_bytes = Path(path).read_bytes()
-    return io.BytesIO(file_bytes)
-
-
 # What numpy and zipfile raise on a truncated, empty or corrupt archive, or
 # on a file that is not an .npz archive at all.
 ARCHIVE_ERRORS = (
@@ -90,22 +75,28 @@ def read_staged_arrays(path: Path | str, record: Any) -> dict[str, np.ndarray]:
     archive, or lacks a required array, raises an error naming the file, so
     one bad file among 122,352 can be found.
     """
-    in_memory = read_in_one_call(path)
-    required = [
-        name for name in record._fields if name not in record._field_defaults
-    ]
+    # np.load on a path makes a seek and a read per zip member, and each of
+    # those calls waits on Kaggle's /kaggle/input mount.
+    in_memory = io.BytesIO(Path(path).read_bytes())
     try:
         with np.load(in_memory) as staged:
-            stored = set(staged.files)
-            present = [name for name in record._fields if name in stored]
-            arrays = {name: staged[name] for name in present}
+            names = [name for name in record._fields if name in staged.files]
+            arrays = {name: staged[name] for name in names}
     except ARCHIVE_ERRORS as error:
         message = f"{path} is not a readable staged file ({error!r})"
         raise ValueError(message) from error
-    missing = [name for name in required if name not in arrays]
+    required = set(record._fields) - set(record._field_defaults)
+    missing = sorted(required - set(arrays))
     if missing:
         raise ValueError(f"{path} lacks the staged arrays {missing}")
     return arrays
+
+
+def refuse(path: Path | str, problems: dict[str, bool]) -> None:
+    """Raises an error naming the file and every problem that is true."""
+    found = [problem for problem, is_found in problems.items() if is_found]
+    if found:
+        raise ValueError(f"{path}: {', '.join(found)}")
 
 
 class StagedFile(NamedTuple):
@@ -151,11 +142,10 @@ class StagedFile(NamedTuple):
             check_provenance(arrays["provenance"], path, hint)
         dot_count = int(arrays["feature_lengths"].sum())
         row_count = len(arrays["map_rows"])
-        if dot_count != row_count:
-            raise ValueError(
-                f"{path}: feature_lengths sum to {dot_count}"
-                f" over {row_count} map rows"
-            )
+        problem = (
+            f"feature_lengths sum to {dot_count} over {row_count} map rows"
+        )
+        refuse(path, {problem: dot_count != row_count})
         return cls(**arrays)
 
 
@@ -193,34 +183,33 @@ class Submission(NamedTuple):
         """Raises unless every row is one target's 6 finite futures with
         confidences that are non-negative and sum to 1, each target once.
         """
-        target_count = len(self.track_id)
-        expected_shape = (target_count, NUM_PREDICTED_MODES)
-        trajectory_shape = expected_shape + (len(SUBMISSION_FUTURE_INDICES), 2)
-        problems = []
-        if self.scenario_id.shape != (target_count,):
-            problems.append(f"scenario_id shape {self.scenario_id.shape}")
-        if self.world_trajectories.shape != trajectory_shape:
-            problems.append(f"trajectory shape {self.world_trajectories.shape}")
-        if self.confidences.shape != expected_shape:
-            problems.append(f"confidence shape {self.confidences.shape}")
-        if problems:
-            raise ValueError(f"{path}: {', '.join(problems)}")
-        if not np.isfinite(self.world_trajectories).all():
-            problems.append("non-finite trajectories")
-        if not np.isfinite(self.confidences).all():
-            problems.append("non-finite confidences")
-        if (self.confidences < 0).any():
-            problems.append("negative confidences")
-        confidence_sums = self.confidences.sum(axis=1)
-        if not np.allclose(confidence_sums, 1.0, atol=CONFIDENCE_SUM_TOLERANCE):
-            problems.append("confidences that do not sum to 1")
-        targets = set(
-            zip(self.scenario_id.tolist(), self.track_id.tolist(), strict=True)
-        )
-        if len(targets) != target_count:
-            problems.append(f"{target_count - len(targets)} repeated targets")
-        if problems:
-            raise ValueError(f"{path}: {', '.join(problems)}")
+        count = len(self.track_id)
+        confidence_shape = (count, NUM_PREDICTED_MODES)
+        path_shape = (*confidence_shape, len(SUBMISSION_FUTURE_INDICES), 2)
+        ids = self.scenario_id
+        paths = self.world_trajectories
+        confidences = self.confidences
+        shape_problems = {
+            f"scenario_id shape {ids.shape}": ids.shape != (count,),
+            f"trajectory shape {paths.shape}": paths.shape != path_shape,
+            f"confidence shape {confidences.shape}": (
+                confidences.shape != confidence_shape
+            ),
+        }
+        refuse(path, shape_problems)
+        targets = set(zip(ids.tolist(), self.track_id.tolist(), strict=True))
+        repeated = count - len(targets)
+        sum_errors = np.abs(confidences.sum(axis=1) - 1.0)
+        value_problems = {
+            "non-finite trajectories": not np.isfinite(paths).all(),
+            "non-finite confidences": not np.isfinite(confidences).all(),
+            "negative confidences": (confidences < 0).any(),
+            "confidences that do not sum to 1": (
+                not (sum_errors <= CONFIDENCE_SUM_TOLERANCE).all()
+            ),
+            f"{repeated} repeated targets": repeated > 0,
+        }
+        refuse(path, value_problems)
 
 
 class TrackArrays(NamedTuple):
