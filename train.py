@@ -23,26 +23,30 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
-from torch import Tensor, distributed
+from torch import Tensor, distributed, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
-from womd import layout, pipeline
+from womd import layout, loss, pipeline
 from womd.checkpoint import (
-    GradScaler,
+    ANCHORS_KEY,
+    Checkpoint,
+    check_model_state,
+    load_anchor_file,
     load_checkpoint,
-    previous_path,
     save_checkpoint,
+    suffixed,
 )
 from womd.metrics import (
     LOG_EVERY_BATCHES,
+    NO_OPTIMISER_STEP,
     EpochProgress,
     OptimiserStep,
     Scalars,
 )
-from womd.motionnet_task import MotionNetTask
+from womd.model import MotionPredictor
 from womd.pipeline import BatchSettings
-from womd.training_task import HoldoutScores
+from womd.schedule import PlateauRule, PlateauState, Schedule
 from womd.views import TargetInputs
 
 # The peak learning rate unless --learning-rate sets another.
@@ -50,7 +54,31 @@ LEARNING_RATE = 1e-3
 SECONDS_PER_HOUR = 3600
 STACK_DUMP_SECONDS = 1800
 
-Batches = Iterable[TargetInputs]
+# AdamW's own default weight decay, applied to weight matrices only.
+WEIGHT_DECAY = 0.01
+
+# Older torch versions only have the CUDA scaler.
+GradScaler = getattr(torch.amp, "GradScaler", torch.cuda.amp.GradScaler)
+
+
+def weight_decay_groups(network: nn.Module) -> list[dict[str, Any]]:
+    """Splits parameters so weight decay applies to matrices only, not to
+    biases or norms.
+    """
+    parameters = list(network.parameters())
+    decayed = [parameter for parameter in parameters if parameter.ndim >= 2]
+    undecayed = [parameter for parameter in parameters if parameter.ndim < 2]
+    return [
+        {"params": decayed, "weight_decay": WEIGHT_DECAY},
+        {"params": undecayed, "weight_decay": 0.0},
+    ]
+
+
+class HoldoutScores(NamedTuple):
+    """The held-out pass's pooled table and its per-type, per-horizon one."""
+
+    overall: Scalars
+    by_type: Scalars
 
 
 class EpochPlan(NamedTuple):
@@ -65,83 +93,6 @@ class EpochPlan(NamedTuple):
     batch_size: int
     designated_only: bool
     steps_per_epoch: int
-
-    @classmethod
-    def stored(cls, record: dict[str, Any] | None) -> EpochPlan | None:
-        """The plan a checkpoint holds, or None when it holds none or was
-        written with other fields.
-        """
-        if record is None or set(record) != set(cls._fields):
-            return None
-        return cls(**record)
-
-
-class Schedule(NamedTuple):
-    """The learning rate as a function of the step count alone: a linear
-    warm-up, a hold, then an optional cosine fall to zero.
-    """
-
-    peak: float
-    warmup_steps: int
-    decay_start_step: int | None
-    decay_end_step: int | None
-
-    def at(self, step: int) -> float:
-        if step < self.warmup_steps:
-            return self.peak * (step + 1) / self.warmup_steps
-        if self.decay_start_step is None or step < self.decay_start_step:
-            return self.peak
-        decay_length = max(self.decay_end_step - 1 - self.decay_start_step, 1)
-        fraction = min((step - self.decay_start_step) / decay_length, 1.0)
-        # The rate is peak * (1 + cos(pi f)) / 2 for fraction f through the
-        # fall.
-        return self.peak * 0.5 * (1.0 + math.cos(math.pi * fraction))
-
-
-class PlateauState(NamedTuple):
-    """Where the flat phase stands, stored in the checkpoint so a resumed
-    session carries on the same count. flat_epochs is set when the phase
-    ends, fall_epochs once the fall has begun, after which its length is
-    fixed.
-    """
-
-    best_ade: float
-    epochs_without_improvement: int
-    flat_epochs: int | None
-    fall_epochs: int | None
-
-    @classmethod
-    def fresh(cls) -> PlateauState:
-        return cls(math.inf, 0, None, None)
-
-
-class PlateauRule(NamedTuple):
-    """Ends the flat phase after an epoch once held-out minADE has gone
-    patience epochs without beating its best by min_improvement metres,
-    never before min_flat_epochs and always at max_flat_epochs. The best
-    moves only on a counted improvement, so neither a noisy bump nor a run
-    of tiny gains restarts the wait.
-    """
-
-    patience: int
-    min_improvement: float
-    min_flat_epochs: int
-    max_flat_epochs: int
-
-    def after_epoch(self, state: PlateauState, epoch: int, ade: float):
-        """The state after 1-based epoch scored held-out minADE ade."""
-        if state.flat_epochs is not None:
-            return state
-        # A NaN compares false, so an unmeasured epoch counts as no gain.
-        improved = ade <= state.best_ade - self.min_improvement
-        waiting = 0 if improved else state.epochs_without_improvement + 1
-        stalled = waiting >= self.patience and epoch >= self.min_flat_epochs
-        ends = stalled or epoch >= self.max_flat_epochs
-        return state._replace(
-            best_ade=ade if improved else state.best_ade,
-            epochs_without_improvement=waiting,
-            flat_epochs=epoch if ends else None,
-        )
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -160,20 +111,20 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, required=True)
     parser.add_argument("--gradient-clip-norm", type=float, required=True)
     parser.add_argument("--learning-rate", type=float, default=LEARNING_RATE)
-    parser.add_argument("--decay-from-epoch", type=int, default=None)
+    parser.add_argument("--decay-from-epoch", type=int)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--prefetch", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--mixed-precision", action="store_true")
-    parser.add_argument("--holdout-directory", type=Path, default=None)
+    parser.add_argument("--holdout-directory", type=Path)
     # Instead of --decay-from-epoch: hold the rate until held-out minADE
     # stalls (PlateauRule), end the session there, and fall over
     # --decay-epochs when resumed. --epochs is then the most the run takes.
     parser.add_argument("--decay-on-plateau", action="store_true")
-    parser.add_argument("--decay-epochs", type=int, default=None)
-    parser.add_argument("--plateau-patience", type=int, default=None)
-    parser.add_argument("--plateau-min-improvement", type=float, default=None)
-    parser.add_argument("--min-flat-epochs", type=int, default=None)
+    parser.add_argument("--decay-epochs", type=int)
+    parser.add_argument("--plateau-patience", type=int)
+    parser.add_argument("--plateau-min-improvement", type=float)
+    parser.add_argument("--min-flat-epochs", type=int)
     return parser.parse_args()
 
 
@@ -223,6 +174,14 @@ def plateau_rule(arguments: argparse.Namespace) -> PlateauRule | None:
     )
 
 
+def scenes_in(directory: Path, kind: str) -> list[Path]:
+    """The staged files in a directory, refused when there are none."""
+    paths = sorted(directory.glob("*.npz"))
+    if not paths:
+        raise FileNotFoundError(f"no .npz {kind} in {directory}")
+    return paths
+
+
 class TrainingRun:
     """One launch of train.py, set up in full before the first batch: the
     model with its optimiser and scaler restored from any checkpoint, the
@@ -232,71 +191,66 @@ class TrainingRun:
     def __init__(self, arguments: argparse.Namespace) -> None:
         self.launch_time = time.perf_counter()
         self.arguments = arguments
-        # torchrun sets these three; a plain launch is one process.
-        self.process_count = int(os.environ.get("WORLD_SIZE", "1"))
-        self.rank = int(os.environ.get("RANK", "0"))
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        self.is_main = self.rank == 0
-        if arguments.batch_size % self.process_count:
-            raise ValueError(
-                f"--batch-size {arguments.batch_size} does not split over"
-                f" {self.process_count} processes"
-            )
-        self.device = torch.device("cpu")
-        if torch.cuda.is_available():
-            self.device = torch.device("cuda", local_rank)
-            torch.cuda.set_device(self.device)
-        if self.process_count > 1:
-            backend = "nccl" if self.device.type == "cuda" else "gloo"
-            distributed.init_process_group(backend)
+        self.join_processes()
+
         torch.manual_seed(arguments.seed)
-        self.task = MotionNetTask(arguments.anchors, self.device)
+        anchors = load_anchor_file(arguments.anchors)
+        self.network = MotionPredictor(anchors).to(self.device)
         # DDP averages every gradient across the processes; with one
         # process the model is trained directly.
-        self.trainer = self.task.network
+        self.trainer = self.network
+        on_gpu = self.device.type == "cuda"
         if self.process_count > 1:
-            on_gpu = self.device.type == "cuda"
-            device_ids = [local_rank] if on_gpu else None
             self.trainer = DistributedDataParallel(
-                self.task.network, device_ids=device_ids
+                self.network, device_ids=[self.device] if on_gpu else None
             )
-        groups = self.task.parameter_groups()
+        groups = weight_decay_groups(self.network)
         self.optimizer = torch.optim.AdamW(groups, lr=arguments.learning_rate)
-        scaling = arguments.mixed_precision and self.device.type == "cuda"
-        self.scaler = GradScaler(enabled=scaling)
+        self.scaler = GradScaler(enabled=arguments.mixed_precision and on_gpu)
         self.rule = plateau_rule(arguments)
         if self.rule is not None and self.process_count > 1:
             raise ValueError(
                 "--decay-on-plateau reads held-out scores, which only the"
                 " main process computes; train on one process"
             )
-        self.completed_epochs, stored_plan, stored_plateau = self.resume()
-        self.saved_epochs = self.completed_epochs
-        self.plateau = self.restore_plateau(stored_plateau)
 
-        self.all_paths = sorted(arguments.staged_directory.glob("*.npz"))
-        if not self.all_paths:
-            raise FileNotFoundError(
-                f"no .npz scenarios in {arguments.staged_directory}"
-            )
+        checkpoint = self.resume()
+        self.completed_epochs = checkpoint.get("completed_epochs", 0)
+        self.saved_epochs = self.completed_epochs
+        self.plateau = self.restore_plateau(checkpoint.get("plateau"))
+
+        self.all_paths = scenes_in(arguments.staged_directory, "scenarios")
         self.paths = self.all_paths[self.rank :: self.process_count]
-        self.holdout_paths = self.find_holdout_paths()
-        self.plan = self.plan_epochs(stored_plan)
+        self.holdout_paths = []
+        if arguments.holdout_directory is not None:
+            self.holdout_paths = scenes_in(
+                arguments.holdout_directory, "held-out scenes"
+            )
+        self.plan = self.plan_epochs(checkpoint.get("epoch_plan"))
         self.schedule = self.learning_rate_schedule()
         tensorboard = arguments.checkpoint_path.parent / "tensorboard"
         self.writer = SummaryWriter(tensorboard) if self.is_main else None
 
-    def find_holdout_paths(self) -> list[Path]:
-        """The held-out scenes, none without --holdout-directory; a given
-        directory with no scenes is refused before any work starts.
+    def join_processes(self) -> None:
+        """Finds this process's place and device. torchrun sets the three
+        variables; a plain launch is one process.
         """
-        directory = self.arguments.holdout_directory
-        if directory is None:
-            return []
-        paths = sorted(directory.glob("*.npz"))
-        if not paths:
-            raise FileNotFoundError(f"no .npz held-out scenes in {directory}")
-        return paths
+        self.process_count = int(os.environ.get("WORLD_SIZE", "1"))
+        self.rank = int(os.environ.get("RANK", "0"))
+        self.is_main = self.rank == 0
+        if self.arguments.batch_size % self.process_count:
+            raise ValueError(
+                f"--batch-size {self.arguments.batch_size} does not split over"
+                f" {self.process_count} processes"
+            )
+        self.device = torch.device("cpu")
+        if torch.cuda.is_available():
+            local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+            self.device = torch.device("cuda", local_rank)
+            torch.cuda.set_device(self.device)
+        if self.process_count > 1:
+            backend = "nccl" if self.device.type == "cuda" else "gloo"
+            distributed.init_process_group(backend)
 
     def evaluate_holdout(self) -> HoldoutScores:
         """Loss, and minADE and minFDE over the 6 kept modes, for every
@@ -311,7 +265,22 @@ class TrainingRun:
             seed=0,
             designated_only=True,
         )
-        return self.task.holdout(self.holdout_paths, settings, self.device)
+        progress = EpochProgress(self.device)
+        self.network.eval()
+        with torch.no_grad():
+            for host_batch in pipeline.batches(self.holdout_paths, settings):
+                batch = host_batch.each(lambda array: array.to(self.device))
+                rounds = self.network(batch)
+                losses = loss.round_loss_terms(rounds, batch)
+                progress.record(losses, NO_OPTIMISER_STEP, len(batch[0]))
+                progress.add_kept_mode_errors(rounds[-1], batch)
+        self.network.train()
+        overall = {
+            **progress.loss_means("holdout/loss_"),
+            **progress.errors.pooled("holdout/"),
+            "holdout/targets": progress.sample_count,
+        }
+        return HoldoutScores(overall, progress.errors.by_type("holdout_"))
 
     def main_decides(self, decision: bool) -> bool:
         """The main process's decision, sent to every process, so all of them
@@ -344,18 +313,15 @@ class TrainingRun:
         print(" | ".join([heading] + printed))
         self.writer.flush()
 
-    def resume(self) -> tuple[int, EpochPlan | None, dict | None]:
-        """Loads the checkpoint when --resume is set and returns how many epochs
-        are complete and the plan they were trained under. Falls back to the
-        previous checkpoint, which a crash between save_checkpoint's two
-        renames leaves behind.
+    def resume(self) -> Checkpoint:
+        """Restores the model, optimiser and scaler when --resume is set and
+        there is a checkpoint, and returns it; empty for a fresh start.
         """
         if not self.arguments.resume:
-            return 0, None, None
+            return {}
         path = self.arguments.checkpoint_path
-        fallback = previous_path(path)
-        missing = not path.exists() and fallback.exists()
-        if self.is_main and missing:
+        fallback = suffixed(path, ".previous")
+        if self.is_main and not path.exists() and fallback.exists():
             # A crash between save_checkpoint's two renames leaves only the
             # fallback, which is moved back so the checkpoint path holds it.
             fallback.replace(path)
@@ -363,7 +329,7 @@ class TrainingRun:
         if self.process_count > 1:
             distributed.barrier()
         if not path.exists():
-            return 0, None, None
+            return {}
         checkpoint = load_checkpoint(path, self.device)
         plan_record = checkpoint.get("epoch_plan") or {}
         if not plan_record.get("designated_only", True):
@@ -372,14 +338,20 @@ class TrainingRun:
                 " designated targets; start a fresh run instead"
             )
         model_state = checkpoint["model_state"]
-        self.task.check_resume(checkpoint, path)
-        self.task.network.load_state_dict(model_state)
+        check_model_state(self.network, model_state, path)
+        given_anchors = self.network.state_dict()[ANCHORS_KEY]
+        stored_anchors = model_state[ANCHORS_KEY].to(given_anchors.device)
+        if not torch.equal(stored_anchors, given_anchors):
+            raise ValueError(
+                f"{path} was trained with other anchors than"
+                f" {self.arguments.anchors}; resume with the anchors it holds"
+            )
+        self.network.load_state_dict(model_state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state"])
         self.scaler.load_state_dict(checkpoint["gradient_scaler_state"])
         completed = checkpoint["completed_epochs"]
         print(f"resuming {path}: {completed} epochs complete")
-        stored = EpochPlan.stored(checkpoint.get("epoch_plan"))
-        return completed, stored, checkpoint.get("plateau")
+        return checkpoint
 
     def restore_plateau(self, record: dict | None) -> PlateauState | None:
         """The plateau state a resumed run carries on from, checked against
@@ -388,19 +360,19 @@ class TrainingRun:
         as the flat phase ended takes any --decay-epochs.
         """
         path = self.arguments.checkpoint_path
+        if self.rule is None and record is not None:
+            raise ValueError(
+                f"{path} was trained with --decay-on-plateau; resume it"
+                " with the same plateau settings"
+            )
         if self.rule is None:
-            if record is not None:
-                raise ValueError(
-                    f"{path} was trained with --decay-on-plateau; resume it"
-                    " with the same plateau settings"
-                )
             return None
+        if record is None and self.completed_epochs:
+            raise ValueError(
+                f"{path} was trained without --decay-on-plateau; start"
+                " a fresh run instead"
+            )
         if record is None:
-            if self.completed_epochs:
-                raise ValueError(
-                    f"{path} was trained without --decay-on-plateau; start"
-                    " a fresh run instead"
-                )
             return PlateauState.fresh()
         state = PlateauState(**record)
         fall = self.arguments.decay_epochs
@@ -409,22 +381,28 @@ class TrainingRun:
                 f"{path} is part way through a {state.fall_epochs}-epoch"
                 f" fall; resume with --decay-epochs {state.fall_epochs}"
             )
-        if state.flat_epochs is not None:
-            needed = state.flat_epochs + fall
-            if needed > self.arguments.epochs:
-                raise ValueError(
-                    f"{state.flat_epochs} flat epochs and a {fall}-epoch"
-                    f" fall need --epochs {needed} or more"
-                )
+        flat = state.flat_epochs
+        if flat is not None and flat + fall > self.arguments.epochs:
+            raise ValueError(
+                f"{flat} flat epochs and a {fall}-epoch"
+                f" fall need --epochs {flat + fall} or more"
+            )
         return state
+
+    @property
+    def flat_epochs(self) -> int | None:
+        """How long the flat phase lasted; None while it runs and in a run
+        without a plateau rule.
+        """
+        return None if self.plateau is None else self.plateau.flat_epochs
 
     def planned_epochs(self) -> int:
         """The epochs this run trains in all: --epochs, or once the flat
         phase has ended, its length plus the fall.
         """
-        if self.plateau is None or self.plateau.flat_epochs is None:
+        if self.flat_epochs is None:
             return self.arguments.epochs
-        return self.plateau.flat_epochs + self.arguments.decay_epochs
+        return self.flat_epochs + self.arguments.decay_epochs
 
     def batch_settings(self, epoch_index: int) -> BatchSettings:
         arguments = self.arguments
@@ -438,65 +416,63 @@ class TrainingRun:
             designated_only=True,
         )
 
-    def plan_epochs(self, stored: EpochPlan | None) -> EpochPlan:
+    def plan_epochs(self, stored: dict[str, Any] | None) -> EpochPlan:
         """The optimiser steps in one epoch, which the learning-rate schedule is
         measured in, read from the checkpoint when the settings match.
         """
         settings = self.batch_settings(0)
-        stat_lines = []
+        file_lines = []
         for path in self.all_paths:
             stat = path.stat()
-            stat_lines.append(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}")
-        settings_now = (
-            hashlib.sha256("\n".join(stat_lines).encode()).hexdigest(),
-            self.process_count,
-            settings.worker_count,
-            settings.batch_size,
-            settings.designated_only,
+            file_lines.append(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}")
+        digest = hashlib.sha256("\n".join(file_lines).encode()).hexdigest()
+        plan = EpochPlan(
+            scenario_names_digest=digest,
+            process_count=self.process_count,
+            worker_count=settings.worker_count,
+            batch_size=settings.batch_size,
+            designated_only=settings.designated_only,
+            steps_per_epoch=(stored or {}).get("steps_per_epoch"),
         )
-        if stored is not None and stored[:-1] == settings_now:
+        if plan._asdict() == stored:
             print("optimiser step count read from the checkpoint")
-            return stored
+            return plan
         # Each process counts its own share of the files; every process
         # then stops at the smallest count, so none waits on another.
-        own_count = pipeline.steps_per_epoch(self.paths, settings)
-        count = self.smallest(own_count)
+        count = self.smallest(pipeline.steps_per_epoch(self.paths, settings))
         epochs = self.arguments.epochs
         print(
             f"{count} optimiser steps per epoch,"
             f" {count * epochs} over {epochs} epochs"
         )
-        return EpochPlan(*settings_now, steps_per_epoch=count)
+        return plan._replace(steps_per_epoch=count)
 
     def learning_rate_schedule(self) -> Schedule:
-        arguments = self.arguments
+        """Warm-up and hold, then a fall after the flat phase or from
+        --decay-from-epoch to the last planned epoch.
+        """
+        peak = self.arguments.learning_rate
+        warmup_steps = self.arguments.warmup_steps
+        epochs_before_fall = self.flat_epochs
+        if self.arguments.decay_from_epoch is not None:
+            epochs_before_fall = self.arguments.decay_from_epoch - 1
+        if epochs_before_fall is None:
+            return Schedule(peak, warmup_steps, None, None)
         steps = self.plan.steps_per_epoch
-        decay_start = None
-        decay_end = None
-        if self.plateau is not None and self.plateau.flat_epochs is not None:
-            flat_epochs = self.plateau.flat_epochs
-            decay_start = max(flat_epochs * steps, arguments.warmup_steps)
-            decay_end = (flat_epochs + arguments.decay_epochs) * steps
-        if arguments.decay_from_epoch is not None:
-            # The fall starts no earlier than the end of warm-up, so the
-            # rate never drops from the peak in one step.
-            first_decay_step = (arguments.decay_from_epoch - 1) * steps
-            decay_start = max(first_decay_step, arguments.warmup_steps)
-            decay_end = arguments.epochs * steps
-        peak = arguments.learning_rate
-        return Schedule(peak, arguments.warmup_steps, decay_start, decay_end)
+        # The fall starts no earlier than the end of warm-up, so the rate
+        # never drops from the peak in one step.
+        fall_start = max(epochs_before_fall * steps, warmup_steps)
+        fall_end = self.planned_epochs() * steps
+        return Schedule(peak, warmup_steps, fall_start, fall_end)
 
-    def save(self, completed_epochs: int, path: Path | None = None) -> None:
-        """Writes the checkpoint. The resume file is updated only when path
-        is omitted or is that file, so a sidecar cannot replace a finished
-        epoch.
+    def save(self, completed_epochs: int, suffix: str = "") -> None:
+        """Writes the checkpoint, or with a suffix a copy beside it, so a save
+        inside an epoch cannot replace the last finished one.
         """
         if not self.is_main:
             return
-        destination = path or self.arguments.checkpoint_path
-        model_state = self.task.network.state_dict()
         state = {
-            "model_state": model_state,
+            "model_state": self.network.state_dict(),
             "optimizer_state": self.optimizer.state_dict(),
             "gradient_scaler_state": self.scaler.state_dict(),
             "completed_epochs": completed_epochs,
@@ -505,16 +481,14 @@ class TrainingRun:
         }
         if self.plateau is not None:
             state["plateau"] = self.plateau._asdict()
-        state["task"] = self.task.checkpoint_extras()
-        save_checkpoint(destination, state)
-        updates_resume = destination == self.arguments.checkpoint_path
-        if updates_resume:
+        path = self.arguments.checkpoint_path
+        save_checkpoint(suffixed(path, suffix), state)
+        if not suffix:
             self.saved_epochs = completed_epochs
 
     def optimise(self, total: Tensor, rate: float) -> OptimiserStep:
         """Sets this step's rate, then backward pass, gradient clip and
-        optimiser step. Returns whether the gradient was clipped, whether the
-        step was skipped over non-finite gradients, and the pre-clip norm.
+        optimiser step. A step with a non-finite gradient changes no weight.
         """
         clip = self.arguments.gradient_clip_norm
         for group in self.optimizer.param_groups:
@@ -522,13 +496,11 @@ class TrainingRun:
         self.optimizer.zero_grad()
         self.scaler.scale(total).backward()
         self.scaler.unscale_(self.optimizer)
-        parameters = self.task.network.parameters()
-        gradient_norm = torch.nn.utils.clip_grad_norm_(parameters, clip)
+        parameters = self.network.parameters()
+        norm = float(torch.nn.utils.clip_grad_norm_(parameters, clip))
         # A disabled scaler steps on any gradient, so a non-finite one is
         # skipped here instead.
-        step_is_finite = bool(torch.isfinite(gradient_norm))
-        norm = float(gradient_norm)
-        if not self.scaler.is_enabled() and not step_is_finite:
+        if not self.scaler.is_enabled() and not math.isfinite(norm):
             self.optimizer.zero_grad()
             return OptimiserStep(
                 clipped=False, skipped=True, gradient_norm=norm
@@ -540,15 +512,17 @@ class TrainingRun:
         self.scaler.update()
         skipped = self.scaler.get_scale() < scale_before
         # An infinite norm is larger than every clip; that step was skipped.
-        clipped = step_is_finite and norm > clip
+        clipped = math.isfinite(norm) and norm > clip
         return OptimiserStep(clipped, skipped, norm)
 
-    def train_epoch(self, batches: Batches, epoch_index: int) -> Scalars:
+    def train_epoch(
+        self, batches: Iterable[TargetInputs], epoch_index: int
+    ) -> Scalars:
         """One pass over the data: forward and loss, the optimiser step and
         the monitor for each batch, then a log line every LOG_EVERY_BATCHES
         and a checkpoint every --checkpoint-every-seconds.
         """
-        progress = EpochProgress(self.device, self.task.loss_names)
+        progress = EpochProgress(self.device)
         steps_before = epoch_index * self.plan.steps_per_epoch
         mixed_precision = self.scaler.is_enabled()
         last_checkpoint = time.perf_counter()
@@ -559,27 +533,23 @@ class TrainingRun:
                 lambda array: array.to(self.device, non_blocking=True)
             )
             with torch.amp.autocast(self.device.type, enabled=mixed_precision):
-                result = self.task.batch_result(self.trainer, batch)
+                rounds = self.trainer(batch)
+                losses = loss.round_loss_terms(rounds, batch)
             global_step = steps_before + progress.finite_batch_count
             rate = self.schedule.at(global_step)
-            step = self.optimise(result.losses.total, rate)
-            loss_is_finite = progress.record(
-                result.losses, step, batch.future_positions.shape[0]
-            )
-            self.task.monitor(progress, result, batch)
+            step = self.optimise(losses.total, rate)
+            loss_is_finite = progress.record(losses, step, len(batch[0]))
+            progress.monitor_batch(rounds[-1], batch)
 
             if progress.batch_count % LOG_EVERY_BATCHES == 0:
-                heading = f"  batch {progress.batch_count}"
                 scalars = progress.log_scalars(rate)
+                heading = f"  batch {progress.batch_count}"
                 self.report(heading, scalars, global_step + 1)
 
             seconds = time.perf_counter() - last_checkpoint
             if seconds >= self.arguments.checkpoint_every_seconds:
                 if loss_is_finite:
-                    recorded, destination = checkpoint_destination(
-                        self.arguments.checkpoint_path, epoch_index, False
-                    )
-                    self.save(recorded, destination)
+                    self.save(epoch_index, ".periodic")
                 last_checkpoint = time.perf_counter()
             # Every process stops at the same step count, so no process
             # waits for a gradient the others will never send.
@@ -588,158 +558,100 @@ class TrainingRun:
             wait_start = time.perf_counter()
         return progress.epoch_scalars()
 
-    def stop_message(self, prefix: str, elapsed: float, completed: int) -> str:
-        arguments = self.arguments
-        return (
-            f"{prefix}: {elapsed / SECONDS_PER_HOUR:.2f} h elapsed against a"
-            f" --stop-after-seconds budget of"
-            f" {arguments.stop_after_seconds / SECONDS_PER_HOUR:.2f} h."
+    def out_of_time(
+        self, heading: str, completed: int, seconds_needed: float = 0.0
+    ) -> bool:
+        """Whether the session must end because seconds_needed more would not
+        fit in --stop-after-seconds; says so when it must.
+        """
+        budget = self.arguments.stop_after_seconds
+        elapsed = time.perf_counter() - self.launch_time
+        if not self.main_decides(elapsed + seconds_needed >= budget):
+            return False
+        print(
+            f"{heading}: {elapsed / SECONDS_PER_HOUR:.2f} h elapsed against a"
+            " --stop-after-seconds budget of"
+            f" {budget / SECONDS_PER_HOUR:.2f} h."
             f" {completed} of {self.planned_epochs()} epochs are complete and"
-            f" {arguments.checkpoint_path} holds {self.saved_epochs}."
+            f" {self.arguments.checkpoint_path} holds {self.saved_epochs}."
         )
-
-    def begin_fall(self, epoch_index: int) -> None:
-        """Fixes the fall's length in the plateau state as its first epoch
-        starts, so a later session cannot change it part way.
-        """
-        state = self.plateau
-        if state is None or state.flat_epochs is None:
-            return
-        if state.fall_epochs is None and epoch_index >= state.flat_epochs:
-            fall = self.arguments.decay_epochs
-            self.plateau = state._replace(fall_epochs=fall)
-            self.save(self.completed_epochs)
-
-    def advance_plateau(self, epoch: int, holdout_ade: float) -> bool:
-        """Folds a finished epoch's held-out minADE into the plateau state;
-        returns whether the flat phase ended with it, in which case the
-        schedule now holds the fall.
-        """
-        if self.plateau is None or self.plateau.flat_epochs is not None:
-            return False
-        self.plateau = self.rule.after_epoch(self.plateau, epoch, holdout_ade)
-        if self.plateau.flat_epochs is None:
-            return False
-        self.schedule = self.learning_rate_schedule()
         return True
 
-    def save_branch(self, completed: int) -> None:
-        """Keeps a copy of the checkpoint as the flat phase ended, from which
-        falls of other lengths can be resumed.
+    def begin_fall(self) -> None:
+        """Fixes the fall's length in the checkpoint before its first epoch,
+        so a later session cannot change it part way.
         """
-        branch = branch_path(self.arguments.checkpoint_path)
-        self.save(completed, branch)
+        if self.flat_epochs is None or self.plateau.fall_epochs is not None:
+            return
+        fall_epochs = self.arguments.decay_epochs
+        self.plateau = self.plateau._replace(fall_epochs=fall_epochs)
+        self.save(self.completed_epochs)
+
+    def finish_epoch(self, epoch: int, scalars: Scalars) -> bool:
+        """Reports and scores finished epoch number epoch (from 1) and saves
+        it. Returns whether the flat phase ended with it.
+        """
+        self.report(f"epoch {epoch}/{self.planned_epochs()}", scalars, epoch)
+        holdout_ade = math.nan
+        if self.holdout_paths and self.is_main:
+            overall, by_type = self.evaluate_holdout()
+            holdout_ade = overall["holdout/ade_80step"]
+            self.report(f"held-out after epoch {epoch}", overall, epoch)
+            self.report(f"held-out by type after epoch {epoch}", by_type, epoch)
+
+        # Only an epoch whose weights are kept moves the plateau.
+        total = scalars["epoch/loss_total"]
+        if not math.isfinite(total):
+            print(
+                f"epoch {epoch} mean total loss {total},"
+                f" checkpoint left as it was"
+            )
+            return False
+        was_flat = self.plateau is not None and self.flat_epochs is None
+        if was_flat:
+            self.plateau = self.rule.after_epoch(
+                self.plateau, epoch, holdout_ade
+            )
+        self.save(epoch)
+        if not was_flat or self.flat_epochs is None:
+            return False
+        # Falls of other lengths can be resumed from this copy.
+        self.save(epoch, ".flat")
+        branch = suffixed(self.arguments.checkpoint_path, ".flat")
         print(
-            f"flat phase ended after epoch {completed}; {branch} keeps it."
+            f"flat phase ended after epoch {epoch}; {branch} keeps it."
             f" Resume to run the {self.arguments.decay_epochs}-epoch fall."
         )
+        return True
 
     def run(self) -> None:
         """Trains the remaining epochs inside the time budget, checkpointing
         after each finished epoch. With --decay-on-plateau the session also
         ends where the flat phase does.
         """
-        arguments = self.arguments
-        budget = arguments.stop_after_seconds
-        start = self.launch_time
-        last_epoch_seconds = 0.0
-        epoch_index = self.completed_epochs
-        while epoch_index < self.planned_epochs():
+        epoch_seconds = 0.0
+        for epoch_index in range(self.completed_epochs, self.planned_epochs()):
             # Stop before an epoch that would not fit in the time budget,
             # since Kaggle ends a session without warning.
-            elapsed = time.perf_counter() - start
-            if self.main_decides(elapsed + last_epoch_seconds > budget):
-                heading = f"STOPPING BEFORE EPOCH {epoch_index + 1}"
-                print(self.stop_message(heading, elapsed, epoch_index))
+            epoch = epoch_index + 1
+            heading = f"STOPPING BEFORE EPOCH {epoch}"
+            if self.out_of_time(heading, epoch_index, epoch_seconds):
                 return
-
-            self.begin_fall(epoch_index)
+            self.begin_fall()
             epoch_start = time.perf_counter()
             settings = self.batch_settings(epoch_index)
             batches = pipeline.batches(self.paths, settings)
             scalars = self.train_epoch(batches, epoch_index)
-            last_epoch_seconds = time.perf_counter() - epoch_start
-            heading = f"epoch {epoch_index + 1}/{self.planned_epochs()}"
-            self.report(heading, scalars, epoch_index + 1)
-            holdout_ade = math.nan
-            if self.holdout_paths and self.is_main:
-                holdout = self.evaluate_holdout()
-                holdout_ade = holdout.overall[self.task.holdout_metric]
-                heading = f"held-out after epoch {epoch_index + 1}"
-                self.report(heading, holdout.overall, epoch_index + 1)
-                heading = f"held-out by type after epoch {epoch_index + 1}"
-                self.report(heading, holdout.by_type, epoch_index + 1)
-
-            total = scalars["epoch/loss_total"]
-            flat_phase_ended = False
-            if math.isfinite(total):
-                # Only an epoch whose weights are kept moves the plateau.
-                flat_phase_ended = self.advance_plateau(
-                    epoch_index + 1, holdout_ade
-                )
-                recorded, destination = checkpoint_destination(
-                    self.arguments.checkpoint_path, epoch_index, True
-                )
-                self.save(recorded, destination)
-            else:
-                print(
-                    f"epoch {epoch_index + 1} mean total loss {total},"
-                    f" checkpoint left as it was"
-                )
-            if flat_phase_ended:
-                self.save_branch(epoch_index + 1)
+            epoch_seconds = time.perf_counter() - epoch_start
+            if self.finish_epoch(epoch, scalars):
                 return
-
-            elapsed = time.perf_counter() - start
-            if self.main_decides(elapsed >= budget):
-                completed = epoch_index + 1
-                print(self.stop_message("STOPPING EARLY", elapsed, completed))
+            if self.out_of_time("STOPPING EARLY", epoch):
                 return
-            epoch_index += 1
         print(
-            f"done: {arguments.checkpoint_path} holds"
+            f"done: {self.arguments.checkpoint_path} holds"
             f" {self.saved_epochs} epochs"
         )
 
-
-def epochs_recorded(epoch_index: int, finished: bool) -> int:
-    """The completed-epoch count a checkpoint write stores for this epoch."""
-    return epoch_index + int(finished)
-
-
-def branch_path(checkpoint_path: Path) -> Path:
-    """Where a plateau run keeps its checkpoint as the flat phase ended."""
-    return checkpoint_path.with_suffix(checkpoint_path.suffix + ".flat")
-
-
-def checkpoint_destination(path: Path, epoch_index: int, finished: bool):
-    """The epoch count and file for this save. An unfinished epoch is a
-    sidecar, so it cannot replace the finished checkpoint.
-    """
-    recorded = epochs_recorded(epoch_index, finished)
-    if finished:
-        destination = path
-    else:
-        destination = path.with_suffix(path.suffix + ".periodic")
-    return recorded, destination
-
-
-# ------------------------------------------------------------------
-# THE LEARNING RATE, a function of the step count alone
-#
-#   peak |      ______________________
-#        |     /                      `.
-#        |    /                         `.
-#        |   /                            `._
-#      0 +--+---------------------------+-----+--> step
-#         warm-up         hold          cosine fall, reaching
-#                                       zero on the last step
-#
-#   The fall starts at --decay-from-epoch and is off without it. With
-#   --decay-on-plateau the hold instead ends where held-out minADE stalls
-#   (PlateauRule), the session stops there, and the resumed run falls
-#   over --decay-epochs.
-# ------------------------------------------------------------------
 
 if __name__ == "__main__":
     faulthandler.dump_traceback_later(

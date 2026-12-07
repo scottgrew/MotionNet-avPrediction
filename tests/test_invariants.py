@@ -29,7 +29,6 @@ from womd import (
     pipeline,
     pruning,
     store,
-    training_task,
     views,
 )
 from womd.frames import Frame
@@ -1093,7 +1092,7 @@ def test_invalid_future_steps_do_not_poison_mode_distances():
 def test_unscoreable_target_does_not_increment_winner_counts():
     """A target with no valid future must not count toward anchor winners."""
     device = torch.device("cpu")
-    progress = metrics.EpochProgress(device, loss.LossTerms._fields)
+    progress = metrics.EpochProgress(device)
     # The logged future sits at x = 1, where only mode 3 is, so mode 3 is the
     # one winner of the scoreable target; the second target has no valid step.
     future_positions = torch.zeros(2, layout.FUTURE_STEPS, 2)
@@ -1108,7 +1107,10 @@ def test_unscoreable_target_does_not_increment_winner_counts():
         torch.zeros(2, model.QUERY_COUNT),
         torch.zeros(2, model.QUERY_COUNT, 2),
     )
-    targets = future_targets(future_positions, future_mask)
+    history_shape = (2, 1, layout.HISTORY_STEPS, layout.AGENT_FEATURE_DIM)
+    targets = future_targets(future_positions, future_mask)._replace(
+        agent_history=torch.zeros(history_shape)
+    )
     progress.monitor_batch(predicted, targets)
     assert int(progress.winner_counts.sum()) == 1
     assert int(progress.winner_counts[3]) == 1
@@ -1127,7 +1129,7 @@ def test_training_step_runs_on_staged_scenarios(tmp_path):
         reference_implementations.unit_anchor_offsets_per_type()
     )
     optimizer = torch.optim.AdamW(
-        training_task.weight_decay_groups(predictor), lr=train.LEARNING_RATE
+        train.weight_decay_groups(predictor), lr=train.LEARNING_RATE
     )
     batch = next(iter(pipeline.batches(scenario_paths, TWO_STAGED_SCENARIOS)))
     predicted = predictor(batch)[-1]
@@ -1150,9 +1152,7 @@ def test_training_step_runs_on_staged_scenarios(tmp_path):
     )
     assert all(name.startswith(unused) for name in starved), starved
     optimizer.step()
-    progress = metrics.EpochProgress(
-        torch.device("cpu"), loss.LossTerms._fields
-    )
+    progress = metrics.EpochProgress(torch.device("cpu"))
     detached = ModePredictions(*(tensor.detach() for tensor in predicted))
     progress.add_kept_mode_errors(detached, batch)
     scalars = progress.epoch_scalars()
@@ -1301,7 +1301,7 @@ def test_errors_split_by_type_and_horizon():
     """A vehicle, a pedestrian and a cyclist whose best kept mode sits 1, 2
     and 3 m off their logged future score those errors at every horizon;
     the pedestrian's future ends after 3 s, so its 5 s and 8 s final errors
-    are unmeasured, and the 8 s numbers pooled over types are the monitor's.
+    are unmeasured and left out of the pooled one.
     """
     size = SyntheticSize(samples=3, agents=2, polylines=1, dots_per_polyline=2)
     batch = synthetic_inputs(size)
@@ -1313,9 +1313,9 @@ def test_errors_split_by_type_and_horizon():
     for sample, offset in enumerate((1.0, 2.0, 3.0)):
         kept[sample, 0] = torch.tensor([offset, 0.0])
 
-    errors = metrics.TypeHorizonErrors()
+    errors = metrics.ErrorTable()
     errors.add(kept, batch)
-    scalars = errors.scalars("holdout_")
+    scalars = errors.by_type("holdout_")
 
     for name, offset in (
         ("vehicle", 1.0),
@@ -1332,12 +1332,11 @@ def test_errors_split_by_type_and_horizon():
     assert math.isnan(scalars["holdout_pedestrian/fde_8s"])
     assert scalars["holdout_cyclist/fde_8s"] == pytest.approx(3.0)
 
-    progress = metrics.EpochProgress(
-        torch.device("cpu"), loss.LossTerms._fields
-    )
-    progress.add_pruned_errors(kept, batch)
-    pooled = float(progress.ade_sum / progress.ade_count)
-    assert errors.pooled_ade("8s") == pytest.approx(pooled)
+    # Over the types together: (1 + 2 + 3) / 3, and (1 + 3) / 2 without the
+    # pedestrian.
+    pooled = errors.pooled("holdout/")
+    assert pooled["holdout/ade_80step"] == pytest.approx(2.0)
+    assert pooled["holdout/fde_80step"] == pytest.approx(2.0)
 
 
 def test_broken_submission_is_refused(tmp_path):
