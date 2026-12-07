@@ -15,12 +15,11 @@ FUTURE_HORIZON_SECONDS = FUTURE_STEPS * TIMESTEP_SECONDS
 # sets the scale its anchors are fitted at.
 MAXIMUM_ACCELERATION_METRES_PER_SECOND_SQUARED = 3.56
 
-# Agent type vocabulary the model predicts, plus an "other"
-# catch-all used only for staged agent features.
+# The object types the model predicts, in proto enum order. A staged agent
+# row has one more type column, for every other type.
 PREDICTED_OBJECT_TYPES = ("TYPE_VEHICLE", "TYPE_PEDESTRIAN", "TYPE_CYCLIST")
 NUM_OBJECT_TYPES = len(PREDICTED_OBJECT_TYPES)
-AGENT_TYPES = PREDICTED_OBJECT_TYPES + ("TYPE_OTHER",)
-NUM_AGENT_TYPES = len(AGENT_TYPES)
+NUM_AGENT_TYPES = NUM_OBJECT_TYPES + 1
 
 # Staging and model sizing constants, and the version stamp
 # checked against each staged artifact's provenance record.
@@ -34,14 +33,8 @@ STAGING_CODE_VERSION = "2026-08-19-a"
 # only, tracks ending before 8 s left out.
 ANCHOR_FIT_VERSION = "2026-10-26-8s-endpoints"
 
-# Waymo scores 16 of the 80 future steps, every fifth one, the
-# first being scenario step 15, future index 4.
-SUBMISSION_STEPS = 16
-SUBMISSION_STEP_STRIDE = FUTURE_STEPS // SUBMISSION_STEPS
-SUBMISSION_FIRST_FUTURE_INDEX = 15 - (CURRENT_STEP_INDEX + 1)
-SUBMISSION_FUTURE_INDICES = tuple(
-    range(SUBMISSION_FIRST_FUTURE_INDEX, FUTURE_STEPS, SUBMISSION_STEP_STRIDE)
-)
+# Waymo scores every fifth step, the first being scenario step 15.
+SUBMISSION_FUTURE_INDICES = tuple(range(4, FUTURE_STEPS, 5))
 
 # Input scales. Each is the standard deviation of that quantity
 # as the model reads it, measured on every 60th training scenario.
@@ -64,24 +57,12 @@ AGENT_TYPE = slice(8, 8 + NUM_AGENT_TYPES)
 AGENT_IS_SDC = AGENT_TYPE.stop
 AGENT_FEATURE_DIM = AGENT_IS_SDC + 1
 
-# Traffic signal state vocabulary, one-hot per history step in a
-# lane's signal history.
-TRAFFIC_SIGNAL_STATES = (
-    "LANE_STATE_UNKNOWN",
-    "LANE_STATE_ARROW_STOP",
-    "LANE_STATE_ARROW_CAUTION",
-    "LANE_STATE_ARROW_GO",
-    "LANE_STATE_STOP",
-    "LANE_STATE_CAUTION",
-    "LANE_STATE_GO",
-    "LANE_STATE_FLASHING_STOP",
-    "LANE_STATE_FLASHING_CAUTION",
-)
-NUM_TRAFFIC_SIGNAL_STATES = len(TRAFFIC_SIGNAL_STATES)
+# One-hot columns per history step of a lane's signal history, one for each
+# value of TrafficSignalLaneState.State in map.proto.
+NUM_TRAFFIC_SIGNAL_STATES = 9
 SIGNAL_HISTORY_SHAPE = (HISTORY_STEPS, NUM_TRAFFIC_SIGNAL_STATES)
 
-# Vocabularies for the one-hot blocks of a map dot row, the kind of
-# feature a dot belongs to and then the lane, line and edge types.
+# The kind of map feature a dot belongs to, in one-hot order.
 MAP_POLYLINE_KINDS = (
     "lane",
     "road_line",
@@ -91,47 +72,22 @@ MAP_POLYLINE_KINDS = (
     "speed_bump",
     "driveway",
 )
-NUM_MAP_POLYLINE_KINDS = len(MAP_POLYLINE_KINDS)
-
-LANE_TYPES = (
-    "TYPE_UNDEFINED",
-    "TYPE_FREEWAY",
-    "TYPE_SURFACE_STREET",
-    "TYPE_BIKE_LANE",
-)
-NUM_LANE_TYPES = len(LANE_TYPES)
-
-ROAD_LINE_TYPES = (
-    "TYPE_UNKNOWN",
-    "TYPE_BROKEN_SINGLE_WHITE",
-    "TYPE_SOLID_SINGLE_WHITE",
-    "TYPE_SOLID_DOUBLE_WHITE",
-    "TYPE_BROKEN_SINGLE_YELLOW",
-    "TYPE_BROKEN_DOUBLE_YELLOW",
-    "TYPE_SOLID_SINGLE_YELLOW",
-    "TYPE_SOLID_DOUBLE_YELLOW",
-    "TYPE_PASSING_DOUBLE_YELLOW",
-)
-
-ROAD_EDGE_TYPES = (
-    "TYPE_UNKNOWN",
-    "TYPE_ROAD_EDGE_BOUNDARY",
-    "TYPE_ROAD_EDGE_MEDIAN",
-)
-# Road lines and road edges share one boundary-type one-hot,
-# lines first.
-BOUNDARY_TYPES = ROAD_LINE_TYPES + ROAD_EDGE_TYPES
-NUM_BOUNDARY_TYPES = len(BOUNDARY_TYPES)
+# The sizes of the proto enums LaneType, RoadLineType and RoadEdgeType in
+# map.proto, whose values are the one-hot columns.
+NUM_LANE_TYPES = 4
+NUM_ROAD_LINE_TYPES = 9
+NUM_ROAD_EDGE_TYPES = 3
 
 # Column layout of one map dot row, 32 columns, in order. Columns
 # that do not apply to a dot's kind stay zero.
 MAP_POSITION = slice(0, 2)
 MAP_DIRECTION = slice(2, 4)
-MAP_KIND = slice(4, 4 + NUM_MAP_POLYLINE_KINDS)
+MAP_KIND = slice(4, 4 + len(MAP_POLYLINE_KINDS))
 MAP_LANE_TYPE = slice(MAP_KIND.stop, MAP_KIND.stop + NUM_LANE_TYPES)
 MAP_SPEED_LIMIT = MAP_LANE_TYPE.stop
 MAP_BOUNDARY_TYPE = slice(
-    MAP_SPEED_LIMIT + 1, MAP_SPEED_LIMIT + 1 + NUM_BOUNDARY_TYPES
+    MAP_SPEED_LIMIT + 1,
+    MAP_SPEED_LIMIT + 1 + NUM_ROAD_LINE_TYPES + NUM_ROAD_EDGE_TYPES,
 )
 MAP_STOP_POINT = slice(MAP_BOUNDARY_TYPE.stop, MAP_BOUNDARY_TYPE.stop + 2)
 # The two crossing codes stay last because the map encoder slices
@@ -141,13 +97,11 @@ MAP_RIGHT_BOUNDARY_CROSSING = MAP_LEFT_BOUNDARY_CROSSING + 1
 MAP_FEATURE_DIM = MAP_RIGHT_BOUNDARY_CROSSING + 1
 # A crossing code is 0 for no boundary, else 1 + the road line
 # type of the boundary on that side of the lane.
-NUM_BOUNDARY_CROSSING_CODES = len(ROAD_LINE_TYPES) + 1
+NUM_BOUNDARY_CROSSING_CODES = NUM_ROAD_LINE_TYPES + 1
 
 # One signal history per polyline, flattened to a one-hot signal
 # state for each history step.
 POLYLINE_SIGNAL_DIM = HISTORY_STEPS * NUM_TRAFFIC_SIGNAL_STATES
-
-LANE_SIDES = ("left", "right")
 
 # The history steps, ending at the current one, and the future steps
 # of a 91-step track.

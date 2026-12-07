@@ -75,8 +75,7 @@ def fit_type(type_name: str, positions: Tensor) -> tuple[Tensor, Tensor]:
     )
     fitted = kmeans.fit(positions.numpy())
     assignment = torch.from_numpy(fitted.labels_).to(torch.long)
-    counts = torch.zeros(model.QUERY_COUNT, dtype=torch.long)
-    counts.index_add_(0, assignment, torch.ones_like(assignment))
+    counts = torch.bincount(assignment, minlength=model.QUERY_COUNT)
     order = torch.argsort(counts, descending=True, stable=True)
     centres = torch.from_numpy(fitted.cluster_centers_).to(positions.dtype)
     stop_reason = "convergence"
@@ -110,7 +109,11 @@ def main() -> None:
         per_type_anchors.append(anchors)
 
     unit_anchors = torch.stack(per_type_anchors)
-    provenance = formats.anchor_provenance(arguments.staged_directory)
+    provenance = formats.artifact_provenance(
+        "fit_anchors.py",
+        arguments.staged_directory,
+        anchor_fit=layout.ANCHOR_FIT_VERSION,
+    )
     np.savez(
         arguments.output_path,
         unit_anchors=unit_anchors.numpy().astype(np.float32),

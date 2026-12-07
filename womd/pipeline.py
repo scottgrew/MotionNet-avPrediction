@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from womd import formats, layout, views
+from womd import formats, views
 from womd.views import TargetInputs
 
 COUNT_REPORT_EVERY_FILES = 10000
@@ -56,14 +56,9 @@ class TargetStream(IterableDataset):
         for scenario_index in generator.permutation(len(worker_paths)):
             scenario = formats.StagedFile.load(worker_paths[scenario_index])
             eligible = views.eligible_tracks(scenario, designated_only)
-            chunks = views.scene_chunks(scenario)
-            history_valid = scenario.track_valid[:, layout.HISTORY]
-            history = scenario.track_rows[:, layout.HISTORY]
-            positions = views.last_valid_positions(history, history_valid)
-            for target in generator.permutation(eligible):
-                yield views.target_inputs(
-                    scenario, chunks, int(target), positions
-                )
+            yield from views.scene_targets(
+                scenario, generator.permutation(eligible)
+            )
 
 
 def steps_per_epoch(paths: list[Path], settings: BatchSettings) -> int:

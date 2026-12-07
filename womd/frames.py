@@ -53,18 +53,26 @@ def directions_to_frame(directions: np.ndarray, heading: float) -> np.ndarray:
 
 def headings_to_frame(headings: np.ndarray, heading: float) -> np.ndarray:
     """Headings relative to the frame heading, wrapped to [-pi, pi)."""
-    return wrap_to_pi(np.asarray(headings, dtype=np.float64) - heading)
-
-
-def wrap_to_pi(angles: np.ndarray) -> np.ndarray:
-    # (a + pi) mod 2 pi - pi lands every angle in [-pi, pi).
     full_turn = 2.0 * np.pi
-    shifted = np.asarray(angles, dtype=np.float64) + np.pi
+    shifted = np.asarray(headings, dtype=np.float64) - heading + np.pi
     return shifted % full_turn - np.pi
 
 
 # A heading's (cos, sin) columns, which rotate like a direction.
 HEADING = slice(layout.AGENT_HEADING_COSINE, layout.AGENT_HEADING_SINE + 1)
+
+
+def _move(
+    rows: ndarray, frame: Frame, points: slice, directions: tuple[slice, ...]
+) -> ndarray:
+    """Copies rows and moves one position block and each direction block."""
+    moved = rows.copy()
+    moved[..., points] = positions_to_frame(rows[..., points], frame)
+    for direction in directions:
+        moved[..., direction] = directions_to_frame(
+            rows[..., direction], frame.heading
+        )
+    return moved
 
 
 def agent_frame(rows: ndarray) -> Frame:
@@ -81,28 +89,16 @@ def rows_to_frame(rows: ndarray, frame: Frame) -> ndarray:
     """Re-expresses agent rows' position, velocity and heading columns in
     another agent's frame.
     """
-    moved = rows.copy()
-    moved[..., layout.AGENT_POSITION] = positions_to_frame(
-        rows[..., layout.AGENT_POSITION], frame
+    return _move(
+        rows, frame, layout.AGENT_POSITION, (layout.AGENT_VELOCITY, HEADING)
     )
-    moved[..., layout.AGENT_VELOCITY] = directions_to_frame(
-        rows[..., layout.AGENT_VELOCITY], frame.heading
-    )
-    moved[..., HEADING] = directions_to_frame(rows[..., HEADING], frame.heading)
-    return moved
 
 
 def map_rows_to_frame(rows: ndarray, frame: Frame) -> ndarray:
     """Re-expresses map rows' position, direction and stop point columns in a
     frame. A dot with no stop point keeps zeros there.
     """
-    moved = rows.copy()
-    moved[..., layout.MAP_POSITION] = positions_to_frame(
-        rows[..., layout.MAP_POSITION], frame
-    )
-    moved[..., layout.MAP_DIRECTION] = directions_to_frame(
-        rows[..., layout.MAP_DIRECTION], frame.heading
-    )
+    moved = _move(rows, frame, layout.MAP_POSITION, (layout.MAP_DIRECTION,))
     stop_points = rows[..., layout.MAP_STOP_POINT]
     # Zeros mean "no stop point", so a real stop point at the scene origin
     # is dropped too (README, Known limitations); the staged format has no

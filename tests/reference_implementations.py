@@ -72,12 +72,12 @@ def prune_modes_single_sample(trajectories, confidence_logits):
     return trajectories[kept], confidence_logits[kept]
 
 
-def nearest_chunks_full_sort(chunks, path):
+def nearest_chunks_full_sort(chunks, start, travel):
     """Every chunk's nearest dot to the path, all of them sorted; the bounded
     search in womd/views.py must pick the same chunks in the same order.
     """
     positions = chunks.rows[..., layout.MAP_POSITION]
-    distances = views.segment_distance(positions - path.start, path.travel)
+    distances = views.segment_distance(positions - start, travel)
     nearest_dot = np.where(chunks.dot_mask, distances, np.inf).min(axis=1)
     return np.argsort(nearest_dot, kind="stable")[: views.CHUNK_SLOTS]
 
