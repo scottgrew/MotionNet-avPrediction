@@ -16,9 +16,9 @@ import reference_implementations
 import torch
 
 import fit_anchors
+import submit
 import train
 from womd import (
-    baseline,
     checkpoint,
     formats,
     frames,
@@ -484,17 +484,22 @@ def test_anchor_endpoints_are_eight_second_positions(tmp_path):
 def test_batched_pruning_matches_the_loop():
     """The plain single-sample loop is the reference."""
     torch.manual_seed(7)
-    trajectories = pruning.PRUNE_DISTANCE_METRES * torch.randn(
-        2, model.QUERY_COUNT, layout.FUTURE_STEPS, 2
+    trajectories = (
+        0.5
+        * pruning.PRUNE_DISTANCE_METRES
+        * torch.randn(2, model.QUERY_COUNT, layout.FUTURE_STEPS, 2)
     )
     confidence_logits = torch.randn(2, model.QUERY_COUNT)
     trajectories[1] = trajectories[1, :1]
 
     pruned = pruning.prune_modes(trajectories, confidence_logits)
-    kept_counts = pruned.kept_count
-    assert kept_counts[0] > 1 and kept_counts[0] <= layout.NUM_PREDICTED_MODES
-    assert kept_counts[1] == 1
-    for sample_index in range(len(kept_counts)):
+    most_confident = confidence_logits.topk(layout.NUM_PREDICTED_MODES).values
+    # The first sample keeps 5 modes that end apart and fills its last slot
+    # with a dropped one; the second's modes all end together, so one is kept
+    # and the next most confident fill the rest.
+    assert not torch.equal(pruned.confidence_logits[0], most_confident[0])
+    assert torch.equal(pruned.confidence_logits[1], most_confident[1])
+    for sample_index in range(len(trajectories)):
         walked = reference_implementations.prune_modes_single_sample(
             trajectories[sample_index], confidence_logits[sample_index]
         )
@@ -624,7 +629,14 @@ def test_constant_velocity_null_keeps_the_logged_speed():
     )
     agent_history[:, layout.CURRENT_STEP_INDEX, layout.AGENT_POSITION] = start
 
-    trajectories, _ = baseline.constant_velocity(agent_history)
+    batch = TargetInputs(
+        agent_history=agent_history[:, None],
+        agent_history_mask=None,
+        chunk_rows=None,
+        chunk_dot_mask=None,
+        chunk_signal_history=None,
+    )
+    trajectories, _ = submit.constant_velocity(batch)
     step_numbers = torch.arange(1, layout.FUTURE_STEPS + 1, dtype=torch.float32)
     elapsed_seconds = layout.TIMESTEP_SECONDS * step_numbers
     straight_line = start + logged_velocity[0] * elapsed_seconds[:, None]
@@ -1061,7 +1073,7 @@ def test_anchors_are_frozen_buffers():
     parameter_names = {name for name, _ in predictor.named_parameters()}
     assert "mode_decoder.unit_anchors" not in parameter_names
     assert "mode_decoder.unit_anchors" in predictor.state_dict()
-    assert not predictor.unit_anchors.requires_grad
+    assert not predictor.mode_decoder.unit_anchors.requires_grad
 
 
 def test_invalid_future_steps_do_not_poison_mode_distances():
@@ -1278,7 +1290,6 @@ def test_pruning_fills_six_slots_from_three_modes():
             trajectories[0], logits[0]
         )
     )
-    assert pruned.kept_count.item() == 3
     assert torch.equal(pruned.trajectories[0, :3], walked_trajectories)
     assert torch.equal(pruned.confidence_logits[0, :3], walked_logits)
     submitted = pruning.submitted_modes(trajectories, logits)
