@@ -23,6 +23,18 @@ from womd import formats, frames, layout, model, views
 RANDOM_STATE_SEED = 0
 
 
+def agent_reachable_distance(history: Tensor) -> Tensor:
+    """How far an agent could travel in 8 s at constant maximum acceleration
+    from its current speed, v T + a T^2 / 2.
+    """
+    speed = history[:, layout.CURRENT_STEP_INDEX, layout.AGENT_VELOCITY].norm(
+        dim=-1
+    )
+    horizon = layout.FUTURE_HORIZON_SECONDS
+    acceleration = layout.MAXIMUM_ACCELERATION_METRES_PER_SECOND_SQUARED
+    return speed * horizon + 0.5 * acceleration * horizon**2
+
+
 def reachable_endpoints(paths: list[Path]) -> tuple[Tensor, Tensor]:
     """Every designated target's position at 8 s (N, 2) in its own frame,
     and its predicted type (N,). An anchor is where an agent is at 8 s, so a
@@ -51,7 +63,7 @@ def reachable_endpoints(paths: list[Path]) -> tuple[Tensor, Tensor]:
     history = torch.from_numpy(np.stack(histories))
     endpoints = torch.from_numpy(np.stack(positions))
     type_index = model.predicted_type_index(history)
-    reachable_metres = model.agent_reachable_distance(history)
+    reachable_metres = agent_reachable_distance(history)
     reachable = endpoints.norm(dim=-1) <= reachable_metres
     print(
         f"{len(endpoints)} endpoints; {ended_early} tracks ending before 8 s"

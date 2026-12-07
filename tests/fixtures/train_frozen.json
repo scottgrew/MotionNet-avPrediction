@@ -13,8 +13,8 @@
   "health/skipped_steps": 0.0
  },
  "holdout": {
-  "holdout/ade_80step": 15.503453254699707,
-  "holdout/fde_80step": 33.985374450683594,
+  "holdout/ade_80step": 15.503453429539999,
+  "holdout/fde_80step": 33.98537604625408,
   "holdout/loss_classification": 3.980331301689148,
   "holdout/loss_regression": 9.674028515815735,
   "holdout/loss_total": 13.654358863830566,

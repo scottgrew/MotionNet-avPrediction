@@ -16,8 +16,7 @@ import torch
 
 import train
 from womd import checkpoint, formats, layout, loss, model
-from womd.motionnet_task import MotionNetTask
-from womd.training_task import HoldoutScores
+from womd.schedule import PlateauRule, PlateauState, Schedule
 from womd.views import TargetInputs
 
 KERNEL_PATH = (
@@ -55,19 +54,19 @@ def test_warmup_rises_then_holds():
     zero on the last step.
     """
     warmup_steps = 20
-    schedule = train.Schedule(train.LEARNING_RATE, warmup_steps, None, None)
+    schedule = Schedule(train.LEARNING_RATE, warmup_steps, None, None)
     rates = [schedule.at(step) for step in range(200)]
     assert rates[0] < rates[warmup_steps - 1]
     rising = itertools.pairwise(rates[:warmup_steps])
     assert all(later >= earlier for earlier, later in rising)
     assert all(rate == train.LEARNING_RATE for rate in rates[warmup_steps:])
-    lowered = train.Schedule(1e-4, warmup_steps, None, None)
+    lowered = Schedule(1e-4, warmup_steps, None, None)
     assert lowered.at(warmup_steps + 5) == 1e-4
 
 
 def test_rate_holds_then_falls_to_zero():
     """Zero is reached only on the last step."""
-    schedule = train.Schedule(1e-3, 20, 100, 200)
+    schedule = Schedule(1e-3, 20, 100, 200)
     rates = [schedule.at(step) for step in range(200)]
     assert all(rate == 1e-3 for rate in rates[20:100])
     falling = itertools.pairwise(rates[100:200])
@@ -102,10 +101,9 @@ def test_checkpoint_round_trips(tmp_path):
 def test_one_training_step_runs_end_to_end():
     """Forward, loss, backward and optimiser step."""
     torch.manual_seed(0)
-    task = MotionNetTask(ANCHOR_FILE, torch.device("cpu"))
-    predictor = task.network
+    predictor = model.MotionPredictor(checkpoint.load_anchor_file(ANCHOR_FILE))
     optimizer = torch.optim.AdamW(
-        task.parameter_groups(), lr=train.LEARNING_RATE
+        train.weight_decay_groups(predictor), lr=train.LEARNING_RATE
     )
     batch = synthetic_batch()
     total = loss.loss_terms(predictor(batch)[-1], batch).total
@@ -284,16 +282,13 @@ def test_non_finite_step_changes_no_weight(tmp_path):
     run = training_run(staged, tmp_path / "checkpoint.pt")
     assert not run.scaler.is_enabled()
     before = [
-        parameter.detach().clone()
-        for parameter in run.task.network.parameters()
+        parameter.detach().clone() for parameter in run.network.parameters()
     ]
     batch = synthetic_batch()
-    total = loss.loss_terms(run.task.network(batch)[-1], batch).total * float(
-        "nan"
-    )
+    total = loss.loss_terms(run.network(batch)[-1], batch).total * float("nan")
     step = run.optimise(total, rate=1e-3)
     assert step.skipped and not step.clipped
-    after = list(run.task.network.parameters())
+    after = list(run.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
@@ -335,11 +330,10 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
 
     run.scaler = SkippingScaler()
     before = [
-        parameter.detach().clone()
-        for parameter in run.task.network.parameters()
+        parameter.detach().clone() for parameter in run.network.parameters()
     ]
     batch = synthetic_batch()
-    total = loss.loss_terms(run.task.network(batch)[-1], batch).total
+    total = loss.loss_terms(run.network(batch)[-1], batch).total
 
     def infinite_norm(_parameters, _clip, *_args, **_kwargs):
         return torch.tensor(float("inf"))
@@ -351,7 +345,7 @@ def test_skipped_infinite_gradient_is_not_counted_as_clipped(tmp_path):
         step = run.optimise(total, rate=1e-3)
 
     assert step.skipped and not step.clipped
-    after = list(run.task.network.parameters())
+    after = list(run.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
@@ -383,7 +377,7 @@ def test_resume_checks_what_it_resumes(tmp_path):
     )
     assert recounted.plan.steps_per_epoch == expected_steps
 
-    checkpoint_path.replace(checkpoint.previous_path(checkpoint_path))
+    checkpoint_path.replace(checkpoint.suffixed(checkpoint_path, ".previous"))
     restored = training_run(first, checkpoint_path)
     assert checkpoint_path.exists() and restored.completed_epochs == 1
 
@@ -395,19 +389,18 @@ def test_periodic_save_leaves_the_finished_epoch(tmp_path):
     staged = staged_copy(tmp_path / "staged", 0, 2)
     checkpoint_path = tmp_path / "checkpoint.pt"
     run = training_run(staged, checkpoint_path)
-    run.save(*train.checkpoint_destination(checkpoint_path, 0, True))
+    run.save(1)
     finished_bytes = checkpoint_path.read_bytes()
 
-    recorded, sidecar = train.checkpoint_destination(checkpoint_path, 1, False)
-    run.save(recorded, sidecar)
+    run.save(1, ".periodic")
+    sidecar = checkpoint.suffixed(checkpoint_path, ".periodic")
 
     assert checkpoint_path.read_bytes() == finished_bytes
     assert run.saved_epochs == 1
     assert torch.load(sidecar)["completed_epochs"] == 1
-    recorded, destination = train.checkpoint_destination(
-        checkpoint_path, 1, True
-    )
-    assert (recorded, destination) == (2, checkpoint_path)
+    run.save(2)
+    assert run.saved_epochs == 2
+    assert torch.load(checkpoint_path)["completed_epochs"] == 2
 
 
 def test_resume_refuses_weights_trained_on_every_agent(tmp_path):
@@ -482,8 +475,7 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
         str(holdout),
     )
     before = [
-        parameter.detach().clone()
-        for parameter in run.task.network.parameters()
+        parameter.detach().clone() for parameter in run.network.parameters()
     ]
 
     scalars, by_type = run.evaluate_holdout()
@@ -507,11 +499,11 @@ def test_holdout_scores_every_designated_target_and_trains_nothing(tmp_path):
     )
     pooled = weighted / expected_targets
     assert pooled == pytest.approx(scalars["holdout/ade_80step"], rel=1e-5)
-    after = list(run.task.network.parameters())
+    after = list(run.network.parameters())
     assert all(
         torch.equal(old, new) for old, new in zip(before, after, strict=True)
     )
-    assert run.task.network.training
+    assert run.network.training
 
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -542,7 +534,7 @@ RUN_41_FLAT_ADE = (
 
 def replay(rule, ade_by_epoch):
     """The plateau state after each epoch of a sequence of held-out ADEs."""
-    state = train.PlateauState.fresh()
+    state = PlateauState.fresh()
     states = []
     for epoch, ade in enumerate(ade_by_epoch, start=1):
         state = rule.after_epoch(state, epoch, ade)
@@ -556,7 +548,7 @@ def test_plateau_survives_one_noisy_epoch_then_ends_the_flat_phase():
     6 do. A stall before the minimum flat epochs is ignored, and the
     maximum ends the phase whatever the held-out numbers do.
     """
-    rule = train.PlateauRule(
+    rule = PlateauRule(
         patience=2, min_improvement=0.01, min_flat_epochs=6, max_flat_epochs=14
     )
     states = replay(rule, RUN_41_FLAT_ADE)
@@ -618,7 +610,7 @@ def scripted_run(run, ade_by_epoch):
 
     def holdout():
         overall = {"holdout/ade_80step": next(scores)}
-        return HoldoutScores(overall, {})
+        return train.HoldoutScores(overall, {})
 
     patched_batches = unittest.mock.patch.object(
         train.pipeline, "batches", lambda *_: []
@@ -646,7 +638,7 @@ def test_plateau_run_stops_at_the_trigger_and_resumes_into_the_fall(tmp_path):
 
     first = plateau_run(staged, checkpoint_path, holdout)
     assert scripted_run(first, [2.0, 2.0, 2.0]) == [1, 2]
-    branch = train.branch_path(checkpoint_path)
+    branch = checkpoint.suffixed(checkpoint_path, ".flat")
     stored = torch.load(branch, weights_only=False)
     assert stored["completed_epochs"] == 2
     assert stored["plateau"]["flat_epochs"] == 2
@@ -689,7 +681,7 @@ def test_plateau_recipe_is_checked(tmp_path):
         plateau_run(staged, checkpoint_path, holdout, "--decay-from-epoch", "3")
 
     scripted_run(plateau_run(staged, checkpoint_path, holdout), [2.0, 2.0])
-    branch = train.branch_path(checkpoint_path)
+    branch = checkpoint.suffixed(checkpoint_path, ".flat")
     branch_copy = tmp_path / "branch.pt"
     branch_copy.write_bytes(branch.read_bytes())
     longer = plateau_run(staged, branch_copy, holdout, "--decay-epochs", "3")
@@ -758,11 +750,10 @@ def test_begin_fall_writes_fall_epochs_before_epoch_ends(tmp_path):
     checkpoint_path = tmp_path / "checkpoint.pt"
     run = plateau_run(staged, checkpoint_path, holdout)
     scripted_run(run, [2.0, 2.0, 2.0])
-    branch = train.branch_path(checkpoint_path)
+    branch = checkpoint.suffixed(checkpoint_path, ".flat")
     resumed = plateau_run(staged, branch, holdout)
 
     def epoch_only(*_args, **_kwargs):
-        resumed.begin_fall(resumed.completed_epochs)
         raise RuntimeError("crash mid-epoch")
 
     with (

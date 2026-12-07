@@ -101,18 +101,6 @@ def predicted_type_index(history: Tensor) -> Tensor:
     return type_one_hot[:, : layout.NUM_OBJECT_TYPES].argmax(dim=-1)
 
 
-def agent_reachable_distance(history: Tensor) -> Tensor:
-    """How far an agent could travel in 8 s at constant maximum acceleration
-    from its current speed, v T + a T^2 / 2.
-    """
-    speed = history[:, layout.CURRENT_STEP_INDEX, layout.AGENT_VELOCITY].norm(
-        dim=-1
-    )
-    horizon = layout.FUTURE_HORIZON_SECONDS
-    acceleration = layout.MAXIMUM_ACCELERATION_METRES_PER_SECOND_SQUARED
-    return speed * horizon + 0.5 * acceleration * horizon**2
-
-
 def anchor_lines(anchors: Tensor) -> Tensor:
     """Each anchor endpoint (..., 2) as a constant-speed straight line from
     the agent (..., 80, 2). The decoder adds its offsets to these lines and
