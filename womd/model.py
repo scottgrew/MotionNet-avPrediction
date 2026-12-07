@@ -14,28 +14,36 @@ from torch import Tensor, nn
 from womd import layout
 from womd.views import TargetInputs
 
-# Network size, chosen values. Tokens, queries and attention layers
-# share one hidden width.
+# Tokens, queries and attention layers share one width.
 HIDDEN_DIM = 256
 FEEDFORWARD_DIM = 4 * HIDDEN_DIM
 ATTENTION_HEAD_COUNT = 4
 SCENE_ATTENTION_ROUNDS = 6
 DECODER_ROUNDS = 6
 
-# The decoder predicts one future per anchor, 54 per object type;
-# womd/pruning.py later keeps the 6 that Waymo scores.
+# One future per anchor; womd/pruning.py keeps the 6 that Waymo scores.
 QUERY_COUNT = 54
-# A chunk's dots are read relative to its centre in units of half a
-# chunk's length, so a 20 m curve spans about -1 to 1.
+# A chunk's dots are read from its centre in units of half its length.
 CHUNK_HALF_LENGTH_METRES = (
     layout.MAP_CHUNK_DOTS * layout.MAP_POINT_SPACING_METRES / 2
 )
-# Predicted log sigma is clamped to 0.2 m .. 148 m; without a
-# floor the likelihood rewards ever-narrower Gaussians.
+# 0.2 m to 148 m. Without a floor the likelihood rewards ever-narrower
+# Gaussians.
 MINIMUM_LOG_STANDARD_DEVIATION = -1.609
 MAXIMUM_LOG_STANDARD_DEVIATION = 5.0
 
-# torch's own pre-norm transformer layers, with no dropout.
+# What each input column is divided by before it enters the network.
+AGENT_SCALES = (
+    (layout.AGENT_POSITION, layout.DISTANCE_NORMALISER_METRES),
+    (layout.AGENT_VELOCITY, layout.VELOCITY_NORMALISER_METRES_PER_SECOND),
+    (layout.AGENT_DIMENSIONS, layout.DIMENSION_NORMALISER_METRES),
+)
+MAP_SCALES = (
+    (layout.MAP_POSITION, CHUNK_HALF_LENGTH_METRES),
+    (layout.MAP_SPEED_LIMIT, layout.SPEED_LIMIT_NORMALISER_MILES_PER_HOUR),
+    (layout.MAP_STOP_POINT, layout.DISTANCE_NORMALISER_METRES),
+)
+
 TRANSFORMER_LAYER_SETTINGS = {
     "d_model": HIDDEN_DIM,
     "nhead": ATTENTION_HEAD_COUNT,
@@ -48,9 +56,7 @@ TRANSFORMER_LAYER_SETTINGS = {
 
 
 class ModePredictions(NamedTuple):
-    """What the decoder returns per mode, a path and its per-step log sigma in
-    metres, a confidence logit and the anchor it grew from.
-    """
+    """What the decoder predicts for each anchor, in metres."""
 
     trajectories: Tensor  # (batch, 54, 80, 2)
     log_standard_deviation: Tensor  # (batch, 54, 80, 2)
@@ -62,39 +68,23 @@ RoundPredictions = list[ModePredictions]
 
 
 class Memory(NamedTuple):
-    """The encoded tokens of each target's scene, agents (the target first)
-    then map chunks, and a mask of which tokens are real.
-    """
+    """Encoded scene tokens for each target and a mask of which are real."""
 
     tokens: Tensor  # (targets, 48 + 256, hidden)
     present: Tensor  # (targets, 48 + 256)
 
 
-def agent_feature_divisors() -> Tensor:
-    """Per-feature scale so position (metres), velocity (m/s) and dimensions
-    (metres) are normalised before they enter the network.
-    """
-    divisors = torch.ones(layout.AGENT_FEATURE_DIM)
-    divisors[layout.AGENT_POSITION] = layout.DISTANCE_NORMALISER_METRES
-    divisors[layout.AGENT_VELOCITY] = (
-        layout.VELOCITY_NORMALISER_METRES_PER_SECOND
-    )
-    divisors[layout.AGENT_DIMENSIONS] = layout.DIMENSION_NORMALISER_METRES
+def column_divisors(width: int, scales: tuple) -> Tensor:
+    """One divisor per input column, 1 for every column not in scales."""
+    divisors = torch.ones(width)
+    for columns, scale in scales:
+        divisors[columns] = scale
     return divisors
 
 
-def map_feature_divisors() -> Tensor:
-    """Per-feature scale for map rows: position relative to its chunk's
-    centre, stop point in the target's frame in metres, and speed limit in
-    miles per hour.
-    """
-    divisors = torch.ones(layout.MAP_FEATURE_DIM)
-    divisors[layout.MAP_POSITION] = CHUNK_HALF_LENGTH_METRES
-    divisors[layout.MAP_SPEED_LIMIT] = (
-        layout.SPEED_LIMIT_NORMALISER_MILES_PER_HOUR
-    )
-    divisors[layout.MAP_STOP_POINT] = layout.DISTANCE_NORMALISER_METRES
-    return divisors
+def zero_where_absent(values: Tensor, present: Tensor) -> Tensor:
+    """Replaces absent entries; multiplying by zero would keep a NaN."""
+    return torch.where(present, values, torch.zeros_like(values))
 
 
 def two_layer_mlp(input_width: int) -> nn.Sequential:
@@ -106,44 +96,46 @@ def two_layer_mlp(input_width: int) -> nn.Sequential:
 
 
 def predicted_type_index(history: Tensor) -> Tensor:
-    """Each agent's predicted type index, from the one-hot object type at the
-    current history step.
-    """
+    """Object type index from the one-hot at the current history step."""
     type_one_hot = history[:, layout.CURRENT_STEP_INDEX, layout.AGENT_TYPE]
     return type_one_hot[:, : layout.NUM_OBJECT_TYPES].argmax(dim=-1)
 
 
 def agent_reachable_distance(history: Tensor) -> Tensor:
-    """Upper bound on how far an agent could travel over the future horizon at
-    constant maximum acceleration from its current speed.
+    """How far an agent could travel in 8 s at constant maximum acceleration
+    from its current speed, v T + a T^2 / 2.
     """
     speed = history[:, layout.CURRENT_STEP_INDEX, layout.AGENT_VELOCITY].norm(
         dim=-1
     )
     horizon = layout.FUTURE_HORIZON_SECONDS
     acceleration = layout.MAXIMUM_ACCELERATION_METRES_PER_SECOND_SQUARED
-    # d = v T + a T^2 / 2 for speed v, horizon T and acceleration a.
     return speed * horizon + 0.5 * acceleration * horizon**2
 
 
 def anchor_lines(anchors: Tensor) -> Tensor:
     """Each anchor endpoint (..., 2) as a constant-speed straight line from
-    the agent, (..., 80, 2): future step k sits at k / 80 of the endpoint.
-    The decoder adds its offsets to these lines and the loss assigns each
-    logged future to the nearest one, so both must use this one rule.
+    the agent (..., 80, 2). The decoder adds its offsets to these lines and
+    the loss assigns each future to the nearest, so both use this rule.
     """
     steps = torch.arange(1, layout.FUTURE_STEPS + 1, device=anchors.device)
     ramp = steps.to(anchors.dtype) / layout.FUTURE_STEPS
     return anchors[..., None, :] * ramp[:, None]
 
 
+def own_type_output(
+    heads: nn.ModuleList, hidden: Tensor, type_index: Tensor
+) -> Tensor:
+    """Each sample's output from the head of its own object type."""
+    rows = torch.arange(hidden.shape[0], device=hidden.device)
+    stacked = torch.stack([head(hidden) for head in heads])
+    return stacked[type_index, rows]
+
+
 class ModeDecoder(nn.Module):
-    """Decodes the 54 anchor-conditioned trajectory modes and their confidences
-    from the memory MotionPredictor.encode builds. The trajectory and confidence
-    heads share one hidden layer across object types; each type has its own
-    output layer. Each query is an embedding of its anchor endpoint alone, so
-    mode k always belongs to anchor k. The same heads read the queries after
-    every round, so training can ask every round for a usable answer.
+    """Decodes one future and one confidence per anchor from the encoded
+    scene. A query is an embedding of its anchor alone, so mode k always
+    belongs to anchor k.
     """
 
     def __init__(self, unit_anchors: Tensor) -> None:
@@ -154,8 +146,7 @@ class ModeDecoder(nn.Module):
                 f"unit_anchors has shape {tuple(unit_anchors.shape)},"
                 f" not {expected_shape}"
             )
-        # Anchor endpoints in metres, despite the name, which saved
-        # checkpoints and anchor files depend on.
+        # Endpoints in metres; the name is fixed for saved checkpoints.
         self.register_buffer(
             "unit_anchors", unit_anchors.detach().clone().float()
         )
@@ -166,9 +157,8 @@ class ModeDecoder(nn.Module):
             for _ in range(DECODER_ROUNDS)
         )
         self.head_norm = nn.LayerNorm(HIDDEN_DIM)
-        # Hidden layers shared by every object type; only the output layers are
-        # per type, so a rare type (cyclists are about 2% of targets) reuses
-        # what the common types train.
+        # Every type shares the hidden layers and has its own output layer, so
+        # a rare type (cyclists are about 2%) reuses what the others train.
         self.trajectory_hidden = nn.Sequential(
             nn.Linear(HIDDEN_DIM, FEEDFORWARD_DIM), nn.ReLU()
         )
@@ -180,8 +170,7 @@ class ModeDecoder(nn.Module):
             nn.Linear(FEEDFORWARD_DIM, 2 * layout.FUTURE_STEPS * 2)
             for _ in range(layout.NUM_OBJECT_TYPES)
         )
-        # No bias: one bias shared by all modes cancels in the softmax over
-        # modes.
+        # No bias: one shared by all modes cancels in the softmax.
         self.confidence_heads = nn.ModuleList(
             nn.Linear(FEEDFORWARD_DIM, 1, bias=False)
             for _ in range(layout.NUM_OBJECT_TYPES)
@@ -193,40 +182,32 @@ class ModeDecoder(nn.Module):
         anchors: Tensor,
         lines: Tensor,
         type_index: Tensor,
-    ):
-        """Trajectories and log sigmas (batch, modes, steps, 2) in metres and
-        confidence logits (batch, modes) from one round's queries. lines is
-        anchor_lines(anchors), built once per forward pass. Each sample reads
-        the heads of its own object type, given by type_index (batch,).
+    ) -> ModePredictions:
+        """Reads one round's queries. A path is its anchor's straight line
+        plus the running sum of the predicted per-step offsets.
         """
         queries = self.head_norm(queries)
-        rows = torch.arange(queries.shape[0], device=queries.device)
-        trajectory_hidden = self.trajectory_hidden(queries)
-        trajectory_out = torch.stack(
-            [head(trajectory_hidden) for head in self.trajectory_heads]
+        steps = own_type_output(
+            self.trajectory_heads, self.trajectory_hidden(queries), type_index
         )
-        # Cast up so the cumulative sum below runs in float32 even under
-        # mixed precision.
-        head_shape = queries.shape[:2] + (2, layout.FUTURE_STEPS, 2)
-        head_output = trajectory_out[type_index, rows].float().view(head_shape)
-        step_displacements, log_sigma = head_output.unbind(dim=2)
-        # A mode is its anchor's straight constant-speed line plus the running
-        # sum of the predicted per-step offsets.
-        trajectories = step_displacements.cumsum(dim=-2) + lines
+        # Cast up so the running sum is float32 even under mixed precision.
+        steps = steps.float().unflatten(-1, (2, layout.FUTURE_STEPS, 2))
+        offsets, log_sigma = steps.unbind(dim=2)
+        trajectories = offsets.cumsum(dim=-2) + lines
         log_sigma = log_sigma.clamp(
             MINIMUM_LOG_STANDARD_DEVIATION, MAXIMUM_LOG_STANDARD_DEVIATION
         )
-        confidence_hidden = self.confidence_hidden(queries)
-        confidence_out = torch.stack(
-            [head(confidence_hidden) for head in self.confidence_heads]
+        logits = own_type_output(
+            self.confidence_heads, self.confidence_hidden(queries), type_index
         )
-        confidence_logits = confidence_out[type_index, rows].squeeze(-1)
         return ModePredictions(
-            trajectories, log_sigma, confidence_logits, anchors
+            trajectories, log_sigma, logits.squeeze(-1), anchors
         )
 
     def forward(self, memory: Memory, type_index: Tensor) -> RoundPredictions:
-        """Each round's modes, first round first; the last is the answer."""
+        """Every round's modes; the last round is the model's answer, and
+        training asks every round for a usable one.
+        """
         anchors = self.unit_anchors[type_index]
         lines = anchor_lines(anchors)
         scaled_anchors = anchors / layout.DISTANCE_NORMALISER_METRES
@@ -243,16 +224,16 @@ class ModeDecoder(nn.Module):
 
 
 class MotionPredictor(nn.Module):
-    """The scene encoder and the mode decoder. The encoder's weights live
-    here: an MLP over each agent's 11 history steps, an MLP per map dot that
-    is max-pooled into chunk tokens, and the transformer encoder that relates
-    all the tokens. Everything arrives already in the target's frame.
+    """The whole network: agents and map chunks become tokens, the encoder
+    relates them and the decoder predicts from them.
     """
 
     def __init__(self, unit_anchors: Tensor) -> None:
         super().__init__()
-        self.register_buffer("agent_divisors", agent_feature_divisors())
-        self.register_buffer("map_divisors", map_feature_divisors())
+        agent_divisors = column_divisors(layout.AGENT_FEATURE_DIM, AGENT_SCALES)
+        self.register_buffer("agent_divisors", agent_divisors)
+        map_divisors = column_divisors(layout.MAP_FEATURE_DIM, MAP_SCALES)
+        self.register_buffer("map_divisors", map_divisors)
         crossing_codes = layout.NUM_BOUNDARY_CROSSING_CODES
         self.register_buffer("crossing_code_rows", torch.eye(crossing_codes))
         step_width = layout.AGENT_FEATURE_DIM + 1
@@ -268,28 +249,19 @@ class MotionPredictor(nn.Module):
         )
         self.mode_decoder = ModeDecoder(unit_anchors)
 
-    @property
-    def unit_anchors(self) -> Tensor:
-        return self.mode_decoder.unit_anchors
-
     def agent_tokens(self, inputs: TargetInputs) -> Tensor:
-        """One token per agent slot (B, 48, hidden) from its history steps and
-        one validity flag per step. Invalid steps are replaced by zeros
-        rather than multiplied by zero, so a NaN or inf stored there cannot
-        leak through.
+        """One token per agent slot, from its 11 history steps and a flag
+        per step saying whether it was observed.
         """
-        history = inputs.agent_history
-        step_is_valid = inputs.agent_history_mask.unsqueeze(-1)
-        zeros = torch.zeros_like(history)
-        observed = torch.where(step_is_valid, history, zeros)
-        scaled = observed / self.agent_divisors
-        validity = step_is_valid.to(history.dtype)
-        with_validity = torch.cat([scaled, validity], dim=-1)
+        observed = inputs.agent_history_mask.unsqueeze(-1)
+        history = zero_where_absent(inputs.agent_history, observed)
+        scaled = history / self.agent_divisors
+        with_validity = torch.cat([scaled, observed.to(scaled.dtype)], dim=-1)
         return self.agent_network(with_validity.flatten(start_dim=-2))
 
     def dot_tokens(self, map_rows: Tensor) -> Tensor:
-        """One token per map dot. The two crossing codes are category numbers,
-        not quantities, so each is widened to a one-hot first.
+        """One token per map dot. The two crossing codes are categories, not
+        quantities, so each becomes a one-hot.
         """
         crossing = layout.MAP_LEFT_BOUNDARY_CROSSING
         scaled = map_rows / self.map_divisors
@@ -300,22 +272,15 @@ class MotionPredictor(nn.Module):
         return self.dot_network(features)
 
     def chunk_tokens(self, inputs: TargetInputs) -> tuple[Tensor, Tensor]:
-        """Chunk tokens (B, 256, hidden) and whether each chunk has any dot.
-        A token is its dots relative to the chunk's centre, max-pooled, plus
-        the centre, the mean direction and the chunk's light history. Masked
-        dots and absent chunks are replaced by zeros first, so a NaN stored
-        under a mask cannot reach an index or a token.
+        """One token per map chunk and whether the chunk has any dot. A token
+        is its dots relative to their centre, max-pooled, plus the centre,
+        the mean direction and the lane's light history.
         """
         dot_mask = inputs.chunk_dot_mask
-        stored_rows = inputs.chunk_rows
-        rows_zeros = torch.zeros_like(stored_rows)
-        rows = torch.where(dot_mask.unsqueeze(-1), stored_rows, rows_zeros)
+        rows = zero_where_absent(inputs.chunk_rows, dot_mask.unsqueeze(-1))
         present = dot_mask.any(dim=-1)
-        stored_signals = inputs.chunk_signal_history
-        signal_zeros = torch.zeros_like(stored_signals)
-        chunk_is_present = present[..., None, None]
-        signal_history = torch.where(
-            chunk_is_present, stored_signals, signal_zeros
+        signal_history = zero_where_absent(
+            inputs.chunk_signal_history, present[..., None, None]
         )
         is_dot = dot_mask.unsqueeze(-1).to(rows.dtype)
         dot_count = is_dot.sum(dim=-2).clamp_min(1.0)
@@ -337,9 +302,7 @@ class MotionPredictor(nn.Module):
         return tokens + self.signal_projection(signals), present
 
     def encode(self, inputs: TargetInputs) -> Memory:
-        """The agent and chunk tokens after self-attention, and which of them
-        are real.
-        """
+        """The agent and chunk tokens after self-attention."""
         agent_tokens = self.agent_tokens(inputs)
         agent_present = inputs.agent_history_mask.any(dim=-1)
         chunk_tokens, chunk_present = self.chunk_tokens(inputs)
@@ -349,14 +312,11 @@ class MotionPredictor(nn.Module):
         return Memory(encoded, present)
 
     def forward(self, inputs: TargetInputs) -> RoundPredictions:
-        """One ModePredictions per decoder round, with anchors chosen by each
-        target's predicted type; the last round is the model's answer.
-        Training reads every round, so this is the one call DDP wraps.
+        """Every decoder round's modes, from the anchors of each target's own
+        type (agent slot 0 is the target).
         """
-        memory = self.encode(inputs)
-        own_history = inputs.agent_history[:, 0]
-        type_index = predicted_type_index(own_history)
-        return self.mode_decoder(memory, type_index)
+        type_index = predicted_type_index(inputs.agent_history[:, 0])
+        return self.mode_decoder(self.encode(inputs), type_index)
 
 
 # ------------------------------------------------------------------

@@ -13,7 +13,6 @@ import argparse
 import functools
 import time
 from pathlib import Path
-from typing import NamedTuple
 
 import foxglove
 import numpy as np
@@ -58,8 +57,7 @@ MAP_KIND_COLORS = (
     color(0.8, 0.6, 0.2),
     color(0.4, 0.4, 0.3),
 )
-# One agent colour per column of the type one-hot, vehicle, pedestrian,
-# cyclist and then other.
+# Vehicle, pedestrian, cyclist and other, the order of the type one-hot.
 AGENT_TYPE_COLORS = (
     color(0.3, 0.5, 0.9),
     color(0.3, 0.8, 0.4),
@@ -96,34 +94,17 @@ def line_strip(positions: ndarray, width: float, line_color: messages.Color):
     )
 
 
-class SceneEntityRef(NamedTuple):
-    """Foxglove's SceneEntity hides its id; tests read this view."""
-
-    id: str
-    foxglove: messages.SceneEntity
-
-
-class LayerUpdate(NamedTuple):
-    """Foxglove's SceneUpdate hides its entities list, so callers inspect
-    this wrapper and log the bundled message.
-    """
-
-    entities: list[SceneEntityRef]
-    message: messages.SceneUpdate
-
-
 def scene_update(name: str, stamp: Timestamp, **primitives: list):
-    """One scene-frame entity; sending another with the same name replaces
-    it in the viewer.
+    """One entity in the scene frame; sending another with the same name
+    replaces it in the viewer.
     """
-    foxglove = messages.SceneEntity(
+    entity = messages.SceneEntity(
         timestamp=stamp, frame_id=FRAME_ID, id=name, **primitives
     )
-    entities = [SceneEntityRef(name, foxglove)]
-    return LayerUpdate(entities, messages.SceneUpdate(entities=[foxglove]))
+    return messages.SceneUpdate(entities=[entity])
 
 
-def map_update(scenario: StagedFile, stamp: Timestamp) -> LayerUpdate:
+def map_update(scenario: StagedFile, stamp: Timestamp) -> messages.SceneUpdate:
     """Every map feature as one line through its dots, coloured by kind."""
     if len(scenario.feature_lengths) == 0:
         return scene_update("map", stamp, lines=[], cubes=[])
@@ -156,10 +137,10 @@ def agent_color(rows: ndarray, is_target: bool) -> messages.Color:
     return AGENT_TYPE_COLORS[rows[layout.AGENT_TYPE].argmax()]
 
 
-def agents_update(scenario, tracks: ndarray, step: int, stamp: Timestamp):
-    """A box for every track valid at the step, the predicted tracks in
-    orange.
-    """
+def agents_update(
+    scenario: StagedFile, tracks: ndarray, step: int, stamp: Timestamp
+) -> messages.SceneUpdate:
+    """A box for every track valid at the step, the predicted ones in orange."""
     cubes = []
     for track_index in np.flatnonzero(scenario.track_valid[:, step]):
         rows = scenario.track_rows[track_index, step]
@@ -176,7 +157,9 @@ def agents_update(scenario, tracks: ndarray, step: int, stamp: Timestamp):
     return scene_update("agents", stamp, cubes=cubes)
 
 
-def futures_update(scenario, tracks: ndarray, kept: Kept, stamp: Timestamp):
+def futures_update(
+    scenario: StagedFile, tracks: ndarray, kept: Kept, stamp: Timestamp
+) -> messages.SceneUpdate:
     """Each predicted track's 6 futures in the scene frame, starting at its
     current position, more opaque the more confident.
     """
@@ -201,11 +184,11 @@ def futures_update(scenario, tracks: ndarray, kept: Kept, stamp: Timestamp):
     return scene_update("futures", stamp, lines=lines)
 
 
-def deletion_update(stamp: Timestamp) -> LayerUpdate:
+def deletion_update(stamp: Timestamp) -> messages.SceneUpdate:
     deletion = messages.SceneEntityDeletion(
         timestamp=stamp, type=messages.SceneEntityDeletionType.All, id=""
     )
-    return LayerUpdate([], messages.SceneUpdate(deletions=[deletion]))
+    return messages.SceneUpdate(deletions=[deletion])
 
 
 class LiveView:
@@ -231,21 +214,21 @@ class LiveView:
         milliseconds = 1000 * (time.perf_counter() - start)
         now = messages.Timestamp.now()
         futures = futures_update(scenario, tracks, kept, now)
-        self.futures_channel.log(futures.message)
+        self.futures_channel.log(futures)
         print(
             f"{scenario.scenario_id}: {len(tracks)} targets predicted in"
             f" {milliseconds:.0f} ms"
         )
 
     def play(self, scenario: StagedFile) -> None:
-        """Sends the scene's steps, each due 0.1 s after the last; a step
-        that falls behind is sent at once. The model runs at the current
-        step on the designated targets.
+        """Sends the scene's steps, each due 0.1 s after the last; a step that
+        falls behind is sent at once. The model runs at the current step on
+        the designated targets.
         """
         tracks = views.designated_tracks(scenario)
         now = messages.Timestamp.now()
-        self.futures_channel.log(deletion_update(now).message)
-        self.map_channel.log(map_update(scenario, now).message)
+        self.futures_channel.log(deletion_update(now))
+        self.map_channel.log(map_update(scenario, now))
         start = time.monotonic()
         step_count = scenario.track_valid.shape[1]
         for step in range(step_count):
@@ -253,7 +236,7 @@ class LiveView:
             time.sleep(max(0.0, due - time.monotonic()))
             step_time = messages.Timestamp.now()
             agents = agents_update(scenario, tracks, step, step_time)
-            self.agents_channel.log(agents.message)
+            self.agents_channel.log(agents)
             if step == layout.CURRENT_STEP_INDEX:
                 self.predict_now(scenario, tracks)
 

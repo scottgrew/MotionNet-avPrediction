@@ -21,9 +21,7 @@ ANCHORS_KEY = "mode_decoder.unit_anchors"
 
 
 def load_checkpoint(path: Path | str, device: Device = "cpu") -> Checkpoint:
-    """Loads a checkpoint and checks its code version against the working
-    tree; load_state_dict then refuses any parameter of the wrong shape.
-    """
+    """Loads a checkpoint written by this code version."""
     checkpoint = torch.load(path, map_location=device)
     code_version = checkpoint.get("code_version")
     if code_version != layout.STAGING_CODE_VERSION:
@@ -64,8 +62,8 @@ def load_predictor(path: Path | str) -> MotionPredictor:
 
 
 def load_anchor_file(path: Path | str) -> torch.Tensor:
-    """Loads the fitted per-type anchors from a .npz file and checks their
-    provenance; the model checks their shape.
+    """The fitted per-type anchors, after checking their provenance; the model
+    checks their shape.
     """
     with np.load(path) as anchors_file:
         stored = set(anchors_file.files)
