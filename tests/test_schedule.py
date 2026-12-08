@@ -78,3 +78,6 @@ def test_plateau_survives_one_noisy_epoch_then_ends_the_flat_phase():
     # steady gain holds the rate until the maximum.
     slow = [2.0 - 0.006 * epoch for epoch in range(14)]
     assert flat_epochs(slow) == [None] * 13 + [14]
+    # 4 mm an epoch leaves two epochs in a row without a counted gain.
+    tiny = [2.0 - 0.004 * epoch for epoch in range(6)]
+    assert flat_epochs(tiny) == [None] * 5 + [6]
