@@ -144,15 +144,17 @@ def agents_update(
     cubes = []
     for track_index in np.flatnonzero(scenario.track_valid[:, step]):
         rows = scenario.track_rows[track_index, step]
-        sine = rows[layout.AGENT_HEADING_SINE]
-        cosine = rows[layout.AGENT_HEADING_COSINE]
-        heading = np.arctan2(sine, cosine)
-        center = rows[layout.AGENT_POSITION]
-        pose = flat_pose(center, heading, 0.5 * BOX_HEIGHT)
+        heading = np.arctan2(
+            rows[layout.AGENT_HEADING_SINE], rows[layout.AGENT_HEADING_COSINE]
+        )
         length, width = rows[layout.AGENT_DIMENSIONS]
-        size = messages.Vector3(x=length, y=width, z=BOX_HEIGHT)
-        box_color = agent_color(rows, track_index in tracks)
-        box = messages.CubePrimitive(pose=pose, size=size, color=box_color)
+        box = messages.CubePrimitive(
+            pose=flat_pose(
+                rows[layout.AGENT_POSITION], heading, 0.5 * BOX_HEIGHT
+            ),
+            size=messages.Vector3(x=length, y=width, z=BOX_HEIGHT),
+            color=agent_color(rows, track_index in tracks),
+        )
         cubes.append(box)
     return scene_update("agents", stamp, cubes=cubes)
 
@@ -171,16 +173,12 @@ def futures_update(
     for track_index, paths, confidences in kept_rows:
         frame = frames.agent_frame(scenario.track_rows[track_index])
         scene_paths = frames.positions_from_frame(paths, frame)
-        relative_confidences = confidences / confidences.max()
-        for path, confidence in zip(
-            scene_paths, relative_confidences, strict=True
-        ):
-            start = frame.origin[None]
-            positions = np.concatenate([start, path])
-            opacity = floor + (1.0 - floor) * float(confidence)
+        relative = (confidences / confidences.max()).tolist()
+        for path, confidence in zip(scene_paths, relative, strict=True):
+            positions = np.concatenate([frame.origin[None], path])
+            opacity = floor + (1.0 - floor) * confidence
             line_color = color(*TARGET_RGB, alpha=opacity)
-            line = line_strip(positions, FUTURE_LINE_WIDTH, line_color)
-            lines.append(line)
+            lines.append(line_strip(positions, FUTURE_LINE_WIDTH, line_color))
     return scene_update("futures", stamp, lines=lines)
 
 

@@ -55,16 +55,15 @@ def reachable_endpoints(paths: list[Path]) -> tuple[Tensor, Tensor]:
             own_rows = frames.rows_to_frame(rows, frames.agent_frame(rows))
             histories.append(own_rows[layout.HISTORY])
             positions.append(own_rows[-1, layout.AGENT_POSITION])
-    staged_directory = paths[0].parent if paths else "(no staged files)"
     if not histories:
+        staged_directory = paths[0].parent if paths else "(no staged files)"
         raise ValueError(
             f"no designated track is valid at 8 s in {staged_directory}"
         )
     history = torch.from_numpy(np.stack(histories))
     endpoints = torch.from_numpy(np.stack(positions))
     type_index = model.predicted_type_index(history)
-    reachable_metres = agent_reachable_distance(history)
-    reachable = endpoints.norm(dim=-1) <= reachable_metres
+    reachable = endpoints.norm(dim=-1) <= agent_reachable_distance(history)
     print(
         f"{len(endpoints)} endpoints; {ended_early} tracks ending before 8 s"
         f" and {int((~reachable).sum())} endpoints beyond reachable distance"
@@ -120,7 +119,6 @@ def main() -> None:
         anchors, _ = fit_type(type_name, endpoints[type_index == index])
         per_type_anchors.append(anchors)
 
-    unit_anchors = torch.stack(per_type_anchors)
     provenance = formats.artifact_provenance(
         "fit_anchors.py",
         arguments.staged_directory,
@@ -128,7 +126,7 @@ def main() -> None:
     )
     np.savez(
         arguments.output_path,
-        unit_anchors=unit_anchors.numpy().astype(np.float32),
+        unit_anchors=torch.stack(per_type_anchors).float().numpy(),
         provenance=provenance,
     )
     print(
