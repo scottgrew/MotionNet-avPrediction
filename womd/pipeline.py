@@ -68,31 +68,27 @@ def steps_per_epoch(paths: list[Path], settings: BatchSettings) -> int:
     the waits on each file's read overlap.
     """
     worker_count = max(settings.worker_count, 1)
+    worker_targets = [0] * worker_count
     designated_only = itertools.repeat(settings.designated_only)
     start = time.perf_counter()
-    targets_per_file = np.zeros(len(paths), dtype=np.int64)
     with ThreadPoolExecutor(COUNT_READ_THREADS) as executor:
         counts = executor.map(eligible_count, paths, designated_only)
-        for file_index, count in enumerate(counts):
-            targets_per_file[file_index] = count
-            files_read = file_index + 1
+        for files_read, count in enumerate(counts, start=1):
+            worker_targets[(files_read - 1) % worker_count] += count
             if files_read % COUNT_REPORT_EVERY_FILES == 0:
                 seconds = time.perf_counter() - start
                 print(
                     f"counted {files_read} of {len(paths)} files"
                     f" in {seconds:.0f} s"
                 )
-    step_count = 0
-    for index in range(worker_count):
-        targets = int(targets_per_file[index::worker_count].sum())
-        step_count += math.ceil(targets / settings.batch_size)
-    return step_count
+    return sum(
+        math.ceil(targets / settings.batch_size) for targets in worker_targets
+    )
 
 
 def eligible_count(path: Path, designated_only: bool) -> int:
     tracks = formats.TrackArrays.load(path)
-    eligible = views.eligible_tracks(tracks, designated_only)
-    return len(eligible)
+    return len(views.eligible_tracks(tracks, designated_only))
 
 
 def batches(paths: list[Path], settings: BatchSettings) -> DataLoader:

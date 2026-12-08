@@ -128,9 +128,9 @@ def scene_chunks(scenario: StagedFile) -> SceneChunks:
     return SceneChunks(rows, dot_mask, signals, positions, centres, radii)
 
 
-def segment_distance_squared(points: ndarray, path_end: ndarray) -> ndarray:
-    """Squared distance from each point (..., 2) to the segment from the
-    origin to path_end (2,).
+def segment_distance(points: ndarray, path_end: ndarray) -> ndarray:
+    """Distance from each point (..., 2) to the segment from the origin to
+    path_end (2,).
     """
     # The nearest point on the segment is t * path_end with t the projection
     # p . e / e . e, clipped to [0, 1].
@@ -139,16 +139,7 @@ def segment_distance_squared(points: ndarray, path_end: ndarray) -> ndarray:
     if length_squared != 0.0:
         fraction = np.clip(points @ path_end / length_squared, 0.0, 1.0)
         gap = points - fraction[..., None] * path_end
-    # The squares summed as np.linalg.norm sums them, so a square root of
-    # this is its distance to the last bit.
-    return np.add.reduce(gap * gap, axis=-1)
-
-
-def segment_distance(points: ndarray, path_end: ndarray) -> ndarray:
-    """Distance from each point (..., 2) to the segment from the origin to
-    path_end (2,).
-    """
-    return np.sqrt(segment_distance_squared(points, path_end))
+    return np.linalg.norm(gap, axis=-1)
 
 
 def padded(array: ndarray, length: int) -> ndarray:
@@ -202,13 +193,9 @@ def nearest_chunks(
     """
     candidates = chunks_that_can_be_nearest(chunks, start, travel)
     offsets = chunks.dot_positions[candidates] - start
-    squared = segment_distance_squared(offsets, travel)
+    distances = segment_distance(offsets, travel)
     dot_mask = chunks.dot_mask[candidates]
-    nearest_squared = np.where(dot_mask, squared, np.inf).min(axis=1)
-    # The square root never decreases, so the root of each chunk's smallest
-    # square is its nearest dot's distance exactly, at one root per chunk
-    # instead of one per dot.
-    nearest_dot = np.sqrt(nearest_squared)
+    nearest_dot = np.where(dot_mask, distances, np.inf).min(axis=1)
     # Candidates are in index order, so a stable sort breaks ties by chunk
     # index exactly as sorting every chunk would.
     order = np.argsort(nearest_dot, kind="stable")[:CHUNK_SLOTS]
