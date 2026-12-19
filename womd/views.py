@@ -7,8 +7,8 @@ so a fast agent sees far ahead and a slow one sees around itself.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any, NamedTuple, Union
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
 
 import numpy as np
 from numpy import ndarray
@@ -19,7 +19,6 @@ from womd.frames import agent_frame, map_rows_to_frame, rows_to_frame
 from womd.layout import FUTURE, HISTORY
 
 # How many agents (the target included) and map chunks each target sees.
-# Chosen by Scott 2026-10-19 from their measured exclusions.
 AGENT_SLOTS = 48
 CHUNK_SLOTS = 256
 # Kept on the chunk bounds in nearest_chunks so that float32 rounding in the
@@ -28,23 +27,20 @@ CHUNK_SLOTS = 256
 BOUND_SLACK_METRES = 0.01
 
 
-TrackSource = Union[StagedFile, TrackArrays]
+TrackSource = StagedFile | TrackArrays
 
 
 def eligible_tracks(scenario: TrackSource, designated_only: bool) -> ndarray:
     """Indices of tracks valid at the current step and of a predicted object
     type, optionally restricted to designated targets.
     """
-    now_rows = scenario.track_rows[:, layout.CURRENT_STEP_INDEX]
-    # The predicted types are the first NUM_OBJECT_TYPES columns of the type
-    # one-hot; the column after them is TYPE_OTHER.
-    type_one_hot = now_rows[:, layout.AGENT_TYPE]
-    predicted_columns = type_one_hot[:, : layout.NUM_OBJECT_TYPES]
-    is_predicted_type = predicted_columns.any(axis=1)
-    now_valid = scenario.track_valid[:, layout.CURRENT_STEP_INDEX]
-    is_eligible = now_valid & is_predicted_type
+    now = layout.CURRENT_STEP_INDEX
+    type_one_hot = scenario.track_rows[:, now, layout.AGENT_TYPE]
+    # The column after the predicted types is TYPE_OTHER.
+    is_predicted_type = type_one_hot[:, : layout.NUM_OBJECT_TYPES].any(axis=1)
+    is_eligible = scenario.track_valid[:, now] & is_predicted_type
     if designated_only:
-        is_eligible = is_eligible & scenario.is_designated_target
+        is_eligible &= scenario.is_designated_target
     return np.flatnonzero(is_eligible)
 
 
@@ -60,63 +56,6 @@ def designated_tracks(scenario: StagedFile) -> ndarray:
             f" {len(track_indices)} can be predicted"
         )
     return track_indices
-
-
-def tracks_within(scenario: StagedFile, radius_metres: float) -> ndarray:
-    """Every predictable track but the SDC whose current position is within
-    radius_metres of the scene origin, which is the SDC at the current step:
-    the agents a planner on the SDC has to reckon with, designated or not.
-    """
-    tracks = eligible_tracks(scenario, designated_only=False)
-    now_rows = scenario.track_rows[tracks, layout.CURRENT_STEP_INDEX]
-    positions = now_rows[:, layout.AGENT_POSITION]
-    is_near = (positions**2).sum(axis=1) <= radius_metres**2
-    is_sdc = now_rows[:, layout.AGENT_IS_SDC] > 0
-    return tracks[is_near & ~is_sdc]
-
-
-def scene_at_step(scenario: StagedFile, step: int) -> StagedFile:
-    """Re-stages the scenario so ``step`` is the current step and the prior
-    1.1 s of agent history still fits in the 11 history slots.
-
-    Staged files hold only 11 steps of traffic-signal history (the first
-    ``HISTORY_STEPS`` of ``dynamic_map_states``). When the window moves
-    forward, later history slots that were never staged are filled with
-    ``LANE_STATE_UNKNOWN`` on signalled polylines and left zero elsewhere.
-    """
-    last_step = layout.TOTAL_STEPS - 1
-    if step < layout.CURRENT_STEP_INDEX or step > last_step:
-        raise ValueError(
-            f"{scenario.scenario_id}: step {step} not in"
-            f" [{layout.CURRENT_STEP_INDEX}, {last_step}]"
-        )
-    offset = step - layout.CURRENT_STEP_INDEX
-    step_axis = np.arange(layout.TOTAL_STEPS)
-    source = step_axis + offset
-    in_range = source < layout.TOTAL_STEPS
-    track_rows = np.zeros_like(scenario.track_rows)
-    track_valid = np.zeros_like(scenario.track_valid)
-    track_rows[:, in_range] = scenario.track_rows[:, source[in_range]]
-    track_valid[:, in_range] = scenario.track_valid[:, source[in_range]]
-
-    unknown_index = layout.TRAFFIC_SIGNAL_STATES.index("LANE_STATE_UNKNOWN")
-    unknown = np.zeros(layout.NUM_TRAFFIC_SIGNAL_STATES, dtype=np.float32)
-    unknown[unknown_index] = 1.0
-    histories = scenario.polyline_signal_histories
-    signalled = histories.any(axis=(1, 2))
-    new_signals = np.zeros_like(histories)
-    history_axis = np.arange(layout.HISTORY_STEPS)
-    original_slot = offset + history_axis
-    known = original_slot <= layout.CURRENT_STEP_INDEX
-    new_signals[:, known] = histories[:, original_slot[known]]
-    for slot in history_axis[~known]:
-        new_signals[signalled, slot] = unknown
-
-    return scenario._replace(
-        track_rows=track_rows,
-        track_valid=track_valid,
-        polyline_signal_histories=new_signals,
-    )
 
 
 class SceneChunks(NamedTuple):
@@ -165,6 +104,7 @@ def scene_chunks(scenario: StagedFile) -> SceneChunks:
     chunks_per_polyline = -(-lengths // chunk_dots)
     polylines = np.arange(len(lengths))
     dot_polyline = np.repeat(polylines, lengths)
+    chunk_polyline = np.repeat(polylines, chunks_per_polyline)
     # A dot's place along its polyline is its index minus the index of the
     # polyline's first dot, an exclusive cumulative sum of the lengths.
     first_dot = np.cumsum(lengths) - lengths
@@ -173,37 +113,24 @@ def scene_chunks(scenario: StagedFile) -> SceneChunks:
     dot_chunk = first_chunk[dot_polyline] + along // chunk_dots
     dot_slot = along % chunk_dots
 
-    chunk_count = int(chunks_per_polyline.sum())
-    row_shape = (chunk_count, chunk_dots, layout.MAP_FEATURE_DIM)
-    rows = np.zeros(row_shape, dtype=np.float32)
+    shape = (len(chunk_polyline), chunk_dots)
+    rows = np.zeros((*shape, layout.MAP_FEATURE_DIM), dtype=np.float32)
     rows[dot_chunk, dot_slot] = scenario.map_rows
-    dot_mask = np.zeros((chunk_count, chunk_dots), dtype=bool)
+    dot_mask = np.zeros(shape, dtype=bool)
     dot_mask[dot_chunk, dot_slot] = True
-    chunk_polyline = np.repeat(np.arange(len(lengths)), chunks_per_polyline)
     signals = scenario.polyline_signal_histories[chunk_polyline]
     positions = np.ascontiguousarray(rows[..., layout.MAP_POSITION])
     # Padding dots sit at zero, so summing every slot sums the real dots.
-    # The bound holds around whatever centre the radius is measured from,
-    # so float32 is precise enough.
-    dot_counts = dot_mask.sum(axis=1, dtype=np.float32)[:, None]
-    centres = positions.sum(axis=1) / dot_counts
-    spread_x = positions[..., 0] - centres[:, 0, None]
-    spread_y = positions[..., 1] - centres[:, 1, None]
-    spread_squared = spread_x * spread_x + spread_y * spread_y
-    radii = np.sqrt(np.where(dot_mask, spread_squared, 0.0).max(axis=1))
-    return SceneChunks(
-        rows,
-        dot_mask,
-        signals,
-        positions,
-        centres.astype(np.float64),
-        radii.astype(np.float64),
-    )
+    totals = positions.sum(axis=1, dtype=np.float64)
+    centres = totals / dot_mask.sum(axis=1)[:, None]
+    spread = np.linalg.norm(positions - centres[:, None], axis=-1)
+    radii = np.where(dot_mask, spread, 0.0).max(axis=1)
+    return SceneChunks(rows, dot_mask, signals, positions, centres, radii)
 
 
-def segment_distance_squared(points: ndarray, path_end: ndarray) -> ndarray:
-    """Squared distance from each point (..., 2) to the segment from the
-    origin to path_end (2,).
+def segment_distance(points: ndarray, path_end: ndarray) -> ndarray:
+    """Distance from each point (..., 2) to the segment from the origin to
+    path_end (2,).
     """
     # The nearest point on the segment is t * path_end with t the projection
     # p . e / e . e, clipped to [0, 1].
@@ -212,16 +139,7 @@ def segment_distance_squared(points: ndarray, path_end: ndarray) -> ndarray:
     if length_squared != 0.0:
         fraction = np.clip(points @ path_end / length_squared, 0.0, 1.0)
         gap = points - fraction[..., None] * path_end
-    # The squares summed as np.linalg.norm sums them, so a square root of
-    # this is its distance to the last bit.
-    return np.add.reduce(gap * gap, axis=-1)
-
-
-def segment_distance(points: ndarray, path_end: ndarray) -> ndarray:
-    """Distance from each point (..., 2) to the segment from the origin to
-    path_end (2,).
-    """
-    return np.sqrt(segment_distance_squared(points, path_end))
+    return np.linalg.norm(gap, axis=-1)
 
 
 def padded(array: ndarray, length: int) -> ndarray:
@@ -247,51 +165,46 @@ def last_valid_positions(history: ndarray, valid: ndarray) -> ndarray:
     return rows[:, layout.AGENT_POSITION]
 
 
-class ScenePath(NamedTuple):
-    """A target's 8 s straight path at its current velocity, in the scene
-    frame. Distances to it do not change with the frame, so both selections
-    measure in the scene frame.
-    """
-
-    start: ndarray  # (2,) metres
-    travel: ndarray  # (2,) metres
-
-
-def nearest_agents(scenario: StagedFile, path: ScenePath, target: int):
+def nearest_agents(
+    scenario: StagedFile,
+    target: int,
+    latest: ndarray,
+    start: ndarray,
+    travel: ndarray,
+) -> ndarray:
     """The target, then up to AGENT_SLOTS - 1 other tracks with a valid history
     step, nearest first by their last valid position to the target's path.
+    latest holds every track's last valid position (tracks, 2), computed
+    once per scene by last_valid_positions.
     """
-    history_valid = scenario.track_valid[:, HISTORY]
-    history = scenario.track_rows[:, HISTORY]
-    positions = last_valid_positions(history, history_valid)
-    distances = segment_distance(positions - path.start, path.travel)
-    is_candidate = history_valid.any(axis=1)
+    distances = segment_distance(latest - start, travel)
+    is_candidate = scenario.track_valid[:, HISTORY].any(axis=1)
     is_candidate[target] = False
     others = np.flatnonzero(is_candidate)
     nearest_first = others[np.argsort(distances[others], kind="stable")]
     return np.concatenate([[target], nearest_first[: AGENT_SLOTS - 1]])
 
 
-def nearest_chunks(chunks: SceneChunks, path: ScenePath) -> ndarray:
+def nearest_chunks(
+    chunks: SceneChunks, start: ndarray, travel: ndarray
+) -> ndarray:
     """Up to CHUNK_SLOTS chunk indices, nearest first by each chunk's nearest
     dot to the target's path.
     """
-    candidates = chunks_that_can_be_nearest(chunks, path)
-    offsets = chunks.dot_positions[candidates] - path.start
-    squared = segment_distance_squared(offsets, path.travel)
+    candidates = chunks_that_can_be_nearest(chunks, start, travel)
+    offsets = chunks.dot_positions[candidates] - start
+    distances = segment_distance(offsets, travel)
     dot_mask = chunks.dot_mask[candidates]
-    nearest_squared = np.where(dot_mask, squared, np.inf).min(axis=1)
-    # The square root never decreases, so the root of each chunk's smallest
-    # square is its nearest dot's distance exactly, at one root per chunk
-    # instead of one per dot.
-    nearest_dot = np.sqrt(nearest_squared)
+    nearest_dot = np.where(dot_mask, distances, np.inf).min(axis=1)
     # Candidates are in index order, so a stable sort breaks ties by chunk
     # index exactly as sorting every chunk would.
     order = np.argsort(nearest_dot, kind="stable")[:CHUNK_SLOTS]
     return candidates[order]
 
 
-def chunks_that_can_be_nearest(chunks: SceneChunks, path: ScenePath):
+def chunks_that_can_be_nearest(
+    chunks: SceneChunks, start: ndarray, travel: ndarray
+) -> ndarray:
     """Indices, in increasing order, of every chunk that can be among the
     CHUNK_SLOTS nearest to the path. A chunk's dots are no nearer than its
     centre's distance minus its radius and no farther than plus it, so a
@@ -301,27 +214,29 @@ def chunks_that_can_be_nearest(chunks: SceneChunks, path: ScenePath):
     chunk_count = len(chunks.radii)
     if chunk_count <= CHUNK_SLOTS:
         return np.arange(chunk_count)
-    start = path.start.astype(np.float64)
-    travel = path.travel.astype(np.float64)
-    centre_distance = segment_distance(chunks.centres - start, travel)
+    offsets = chunks.centres - start.astype(np.float64)
+    centre_distance = segment_distance(offsets, travel.astype(np.float64))
     farthest = centre_distance + chunks.radii
     cutoff = np.partition(farthest, CHUNK_SLOTS - 1)[CHUNK_SLOTS - 1]
     nearest = centre_distance - chunks.radii
     return np.flatnonzero(nearest <= cutoff + BOUND_SLACK_METRES)
 
 
-def target_inputs(scenario, chunks: SceneChunks, target: int) -> TargetInputs:
+def target_inputs(
+    scenario: StagedFile, chunks: SceneChunks, target: int, latest: ndarray
+) -> TargetInputs:
     """One target's inputs, everything moved into its frame at the current
-    step and padded to AGENT_SLOTS agents and CHUNK_SLOTS chunks.
+    step and padded to AGENT_SLOTS agents and CHUNK_SLOTS chunks. latest is
+    every track's last valid position (tracks, 2), shared by all targets.
     """
     now = scenario.track_rows[target, layout.CURRENT_STEP_INDEX]
+    start = now[layout.AGENT_POSITION]
     travel = now[layout.AGENT_VELOCITY] * layout.FUTURE_HORIZON_SECONDS
-    path = ScenePath(now[layout.AGENT_POSITION], travel)
     frame = agent_frame(scenario.track_rows[target])
-    agents = nearest_agents(scenario, path, target)
+    agents = nearest_agents(scenario, target, latest, start, travel)
     history = rows_to_frame(scenario.track_rows[agents][:, HISTORY], frame)
     own_track = rows_to_frame(scenario.track_rows[target], frame)
-    chosen = nearest_chunks(chunks, path)
+    chosen = nearest_chunks(chunks, start, travel)
     chunk_rows = map_rows_to_frame(chunks.rows[chosen], frame)
     dot_mask = chunks.dot_mask[chosen]
     # Moving a padded dot's zeros into the target's frame makes them
@@ -340,12 +255,23 @@ def target_inputs(scenario, chunks: SceneChunks, target: int) -> TargetInputs:
     )
 
 
+def scene_targets(
+    scenario: StagedFile, targets: ndarray
+) -> Iterator[TargetInputs]:
+    """Each target's inputs in turn. The map is chunked and the tracks' last
+    valid positions are found once for all of them.
+    """
+    chunks = scene_chunks(scenario)
+    latest = last_valid_positions(
+        scenario.track_rows[:, HISTORY], scenario.track_valid[:, HISTORY]
+    )
+    for target in targets:
+        yield target_inputs(scenario, chunks, int(target), latest)
+
+
 def scene_inputs(scenario: StagedFile, targets: ndarray) -> TargetInputs:
     """Every given target of one scene, stacked on a leading axis."""
     if len(targets) == 0:
         raise ValueError(f"{scenario.scenario_id}: no targets to stack")
-    chunks = scene_chunks(scenario)
-    per_target = []
-    for target in targets:
-        per_target.append(target_inputs(scenario, chunks, int(target)))
-    return TargetInputs(*map(np.stack, zip(*per_target)))
+    per_target = list(scene_targets(scenario, targets))
+    return TargetInputs(*map(np.stack, zip(*per_target, strict=True)))

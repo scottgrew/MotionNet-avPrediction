@@ -1,0 +1,23 @@
+{
+ "epoch": {
+  "epoch/ade_80step": "nan",
+  "epoch/fde_80step": "nan",
+  "epoch/loss_classification": 3.979024330774943,
+  "epoch/loss_regression": 42.060964584350586,
+  "epoch/loss_total": 46.03998947143555,
+  "health/clipped_steps": 1.0,
+  "health/gradient_norm_max": 1134.587158203125,
+  "health/gradient_norm_p50": 165.5989227294922,
+  "health/gradient_norm_p99": 1115.2073934936523,
+  "health/non_finite_losses": 0.0,
+  "health/skipped_steps": 0.0
+ },
+ "holdout": {
+  "holdout/ade_80step": 15.503417476018269,
+  "holdout/fde_80step": 33.98531748698308,
+  "holdout/loss_classification": 3.980331063270569,
+  "holdout/loss_regression": 9.673991322517395,
+  "holdout/loss_total": 13.654322147369385,
+  "holdout/targets": 15.0
+ }
+}

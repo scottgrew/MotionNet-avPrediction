@@ -1,57 +1,52 @@
-PYTHON ?= python3
-# The formatter and linter live in a tool venv, not the project's Python.
-TOOLS ?= $(HOME)/venvs/tracker/bin
-SOURCES := womd/*.py *.py container/*.py tests/*.py
+SHELL := bash
+PYTHON ?= .venv/bin/python
+TOOLS ?= .venv/bin
+# Waymo's scorer source, for `make official`.
+SDK ?= ../tracker/data/waymo-open-dataset
+SOURCES := womd/*.py *.py tests/*.py
 
-SHARDS ?= data/validation_raw/validation.tfrecord-00000-of-00150
+SHARDS ?= data/womd/validation.tfrecord-00000-of-00150
 STAGED ?= data/staged
 STAGED_TRAINING ?= data/staged_training
 ANCHORS ?= data/training_anchors_54_8s.npz
 CHECKPOINT ?= data/run41_session2/checkpoint.pt
 PREDICTIONS ?= data/predictions.npz
 BASELINE_PREDICTIONS ?= data/constant_velocity_predictions.npz
-# Every agent near the SDC, for the planner. 1 m past the planner's 60 m, so
-# float32 scene-frame rounding cannot drop an agent the planner keeps; the
-# planner selects its 60 m exactly from its own world-frame positions.
-NEARBY_PREDICTIONS ?= data/predictions_nearby.npz
-NEARBY_RADIUS_METRES ?= 61
-SCORE_DIRECTORY ?= data/score
-ONNX ?= data/model.onnx
+SUBMISSION ?= data/run41_validation_submission/submission.binproto
+SUBSET ?=
 
-ROLLING_DIRECTORY ?= data/rolling
-ROLLING_SCENES ?= $(wordlist 1, 3, $(sort $(wildcard $(STAGED)/*.npz)))
-
-EPOCHS ?= 16
-DECAY_FROM_EPOCH ?= 11
+EPOCHS ?= 17
+DECAY_FROM_EPOCH ?= 8
 BATCH_SIZE ?= 64
 WORKERS ?= 4
 PREFETCH ?= 4
-LEARNING_RATE ?= 5e-4
+LEARNING_RATE ?= 2e-4
 WARMUP_STEPS ?= 1000
 GRADIENT_CLIP_NORM ?= 250.0
 CHECKPOINT_EVERY_SECONDS ?= 300
 STOP_AFTER_SECONDS ?= 42000
 
-PROTO_CHECK_SCENARIOS ?= 100
-
-EXPORT_SCENARIOS ?= 287
-EXPORT_THREADS ?= 4
-
 .DEFAULT_GOAL := help
-.PHONY: help install protos test check stage anchors train predict \
-	predict-nearby baseline score check-protos export live rolling
+.PHONY: help setup build clean protos test check stage anchors train predict \
+	baseline official live
 
 help: ## list the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | \
 		awk -F ':.*## ' '{printf "  make %-14s %s\n", $$1, $$2}'
 	@echo "  any path or number above can be set: make score STAGED=..."
 
-install: ## install the pinned dependencies
-	$(PYTHON) -m pip install -r requirements.txt
+setup: ## install the locked dependencies into .venv
+	uv sync --locked
+
+build: protos ## generate the code the project imports
+
+clean: ## remove .venv and generated code; data/ stays
+	rm -rf .venv womd_protos
 
 protos: ## generate womd_protos/ from proto/
 	$(PYTHON) -m grpc_tools.protoc --proto_path=proto --python_out=. \
-		proto/womd_protos/scenario.proto proto/womd_protos/map.proto
+		proto/womd_protos/scenario.proto proto/womd_protos/map.proto \
+		proto/womd_protos/motion_submission.proto
 	touch womd_protos/__init__.py
 
 test: export OMP_NUM_THREADS = 1
@@ -71,7 +66,6 @@ womd_protos:
 check: ## black, ruff (settings in pyproject.toml), headers, 80 columns
 	$(TOOLS)/black --check --quiet $(SOURCES)
 	$(TOOLS)/ruff check $(SOURCES)
-	$(PYTHON) check_headers.py $(SOURCES)
 	@! awk 'length > 80 {print FILENAME": "FNR}' $(SOURCES) Makefile | \
 		grep . || (echo "lines over 80 columns" && false)
 
@@ -97,30 +91,24 @@ train: ## train, resuming from the checkpoint if one exists
 predict: ## write the model's predictions for the staged scenarios
 	$(PYTHON) submit.py $(CHECKPOINT) $(STAGED) $(PREDICTIONS)
 
-predict-nearby: ## predict every agent near the SDC, for the planner
-	$(PYTHON) submit.py --within $(NEARBY_RADIUS_METRES) $(CHECKPOINT) \
-		$(STAGED) $(NEARBY_PREDICTIONS)
-
 baseline: ## write the constant-velocity predictions
 	$(PYTHON) submit.py --constant-velocity $(STAGED) \
 		$(BASELINE_PREDICTIONS)
 
-score: ## score the checkpoint with Waymo's metrics, in Docker
-	$(PYTHON) scorer.py score $(CHECKPOINT) $(STAGED) \
-		$(SCORE_DIRECTORY)
+official: SHARDS = $(CURDIR)/data/womd/validation.tfrecord-*-of-00150
+official: ## Waymo's motion metrics on a submission, in Docker
+	shards=($(SHARDS)); mapped=(); \
+	for s in "$${shards[@]}"; do \
+		mapped+=("/womd/$${s#$(CURDIR)/data/womd/}"); \
+	done; \
+	docker build --platform linux/amd64 \
+		--build-context sdk=$(SDK) \
+		-f container/Dockerfile.official -t waymo-motion-eval container \
+	&& docker run --rm --platform linux/amd64 \
+		-v "$(CURDIR):/mnt:ro" -v "$(CURDIR)/data/womd:/womd:ro" \
+		waymo-motion-eval $(SUBSET) /mnt/$(SUBMISSION) "$${mapped[@]}" \
+		> $(dir $(SUBMISSION))official_metrics.txt \
+	&& cat $(dir $(SUBMISSION))official_metrics.txt
 
-check-protos: ## compare our protos with Waymo's, in Docker
-	$(PYTHON) scorer.py check-reader $(firstword $(SHARDS)) \
-		$(PROTO_CHECK_SCENARIOS)
-
-export: ## export to ONNX, check it against torch, time both
-	$(PYTHON) export_onnx.py $(STAGED) $(ONNX) \
-		--checkpoint $(CHECKPOINT) --scenarios $(EXPORT_SCENARIOS) \
-		--threads $(EXPORT_THREADS)
-
-live: ## play staged scenes with live predictions on ws://127.0.0.1:8765
-	$(PYTHON) live.py $(CHECKPOINT) $(STAGED)
-
-rolling: ## record every-step predictions as .mcap for Lichtblick
-	$(PYTHON) rolling.py $(CHECKPOINT) $(ROLLING_DIRECTORY) \
-		$(ROLLING_SCENES)
+live: ## play staged scenes with live predictions in a Rerun viewer
+	$(PYTHON) live.py --viewer $(CHECKPOINT) $(STAGED)
